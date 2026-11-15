@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""歌詞學習（僅限地端）：批次轉換 lyrics/inbox/*.txt → lyrics/s_*.json，並用 MD5 避免重複轉換。
+
+流程：
+  1. 把歌詞 txt 放進 lyrics/inbox/（檔名請用「歌手 - 歌名.txt」）
+  2. python3 add_lyrics.py --scan
+       → 找出「新增或內容有變動」（MD5 與紀錄不同）的 txt，產生 lyrics/work/batch_01.md …（內含提示詞＋歌詞）
+  3. 把每個 batch_XX.md 整份貼給 AI，把 AI 回覆存成 lyrics/work/result_XX.json
+  4. python3 add_lyrics.py --import lyrics/work/result_*.json
+       → 驗證、比對單字庫、寫入 lyrics/、更新 index.json 與 MD5 紀錄
+  其他：--install-example 安裝內建自創範例歌曲（試用畫面）；--status 看進度；--check 驗證所有歌曲；--rebuild-index 重建 index.json
+只需要 Python 標準函式庫。"""
+import glob, hashlib, json, os, re, sys
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+LY = os.path.join(BASE, "lyrics")
+INBOX = os.path.join(LY, "inbox")
+WORK = os.path.join(LY, "work")
+PARTS = os.path.join(WORK, "parts")
+STATE = os.path.join(LY, "state.json")      # {txt檔名: {"md5":..., "song": 歌曲檔名}}
+PLAN = os.path.join(WORK, "plan.json")      # {txt檔名: {"md5":..., "parts": n}}
+
+def jload(p, default):
+    return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else default
+
+def jdump(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+def md5_of(path):
+    return hashlib.md5(open(path, "rb").read()).hexdigest()
+
+def read_txt(path):
+    b = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-16", "cp932"):
+        try: return b.decode(enc)
+        except UnicodeDecodeError: pass
+    return b.decode("utf-8", "replace")
+
+def split_name(fn):
+    base = os.path.splitext(fn)[0]
+    m = re.split(r"\s+[-－–—]\s+", base, maxsplit=1)           # 優先：「歌手 - 歌名」（前後有空白）
+    if len(m) < 2: m = re.split(r"[-－–—]", base, maxsplit=1)    # 其次：「歌手-歌名」（第一個減號）
+    return (m[0].strip(), m[1].strip()) if len(m) == 2 and m[0].strip() and m[1].strip() else ("未分類", base.strip())
+
+def load_grammar():
+    t = open(os.path.join(BASE, "grammar_DB.js"), encoding="utf-8").read()
+    s = t.index("window.GRAMMAR_DB = ") + len("window.GRAMMAR_DB = ")
+    g = json.loads(t[s:t.index("\n};", s) + 2])
+    return [(x["id"], x["title"]) for x in g["scenarios"]] + [(x["id"], x["title"]) for x in g["vaultUnits"]]
+
+def load_vocab():
+    by_kk, by_k, by_kana = {}, {}, {}
+    for lvl in ["N5", "N4", "N3", "N2", "N1"]:
+        p = os.path.join(BASE, "vocab_%s.js" % lvl)
+        if not os.path.exists(p): continue
+        t = open(p, encoding="utf-8").read()
+        for w in json.loads(t[t.index("["):t.rindex("]") + 1]):
+            by_kk.setdefault((w["kanji"], w["kana"]), w["id"])
+            by_k.setdefault(w["kanji"], []).append(w["id"])
+            by_kana.setdefault(w["kana"], []).append(w["id"])
+    return by_kk, by_k, by_kana
+
+def song_id(artist, title):
+    return "s_" + hashlib.sha1((artist + "\n" + title).encode("utf-8")).hexdigest()[:8]
+
+def rebuild_index():
+    songs = []
+    for fn in sorted(os.listdir(LY)):
+        if fn.startswith("s_") and fn.endswith(".json"):
+            d = jload(os.path.join(LY, fn), None)
+            songs.append({"id": d["id"], "artist": d["artist"], "title": d["title"], "file": fn, "lines": len(d["lines"])})
+    songs.sort(key=lambda s: (s["artist"], s["title"]))
+    jdump(os.path.join(LY, "index.json"), {"songs": songs})
+    print("index.json 已更新：%d 首" % len(songs))
+
+def validate_lines(lines, tag0, refs_ok, vocab):
+    errs, warns, unmatched = [], [], 0
+    by_kk, by_k, by_kana = vocab
+    if not isinstance(lines, list) or not lines: return ["%s lines 必須是非空陣列" % tag0], warns, 0
+    for i, ln in enumerate(lines):
+        tag = "%s 第 %d 行" % (tag0, i + 1)
+        for k in ("ja", "kana", "zh"):
+            if not isinstance(ln.get(k), str) or not ln[k].strip(): errs.append("%s 缺少 %s" % (tag, k))
+        if isinstance(ln.get("kana"), str):
+            if re.search(r"[A-Za-z]", ln["kana"]): errs.append("%s kana 含英文字母（疑似羅馬拼音）：%s" % (tag, ln["kana"]))
+            elif re.search(r"[\u4e00-\u9fff]", ln["kana"]): errs.append("%s kana 含漢字，應為純平假名：%s" % (tag, ln["kana"]))
+        if not ln.get("grammar"): warns.append("%s 沒有文法解析" % tag)
+        for g in ln.get("grammar") or []:
+            if not g.get("point") or not g.get("explain"): errs.append("%s 有文法項缺 point/explain" % tag)
+            for r in g.get("refs") or []:
+                if r not in refs_ok: errs.append("%s 文法章節 %s 不存在（只能用 S01~S08、U01~U39）" % (tag, r))
+        for w in ln.get("words") or []:
+            if not (w.get("kanji") and w.get("kana") and w.get("meaning")): errs.append("%s 有單字缺 kanji/kana/meaning：%s" % (tag, w)); continue
+            wid = by_kk.get((w["kanji"], w["kana"]))
+            if not wid:
+                c = by_k.get(w["kanji"]) or by_kana.get(w["kanji"]) or by_kana.get(w["kana"]) or []
+                wid = c[0] if len(c) == 1 else None
+            if wid: w["id"] = wid
+            else: w.pop("id", None); unmatched += 1
+    return errs, warns, unmatched
+
+# ---------------------------------------------------------------- scan
+def chunk_text(text, max_chars):
+    blocks = [b.strip("\n") for b in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n")) if b.strip()]
+    flat = []
+    for b in blocks:                      # 單一段落過長 → 依行再切
+        if len(b) <= max_chars: flat.append(b); continue
+        cur = ""
+        for line in b.split("\n"):
+            if cur and len(cur) + len(line) + 1 > max_chars: flat.append(cur); cur = ""
+            cur += ("\n" if cur else "") + line
+        if cur: flat.append(cur)
+    chunks, cur = [], ""
+    for b in flat:
+        if cur and len(cur) + len(b) + 2 > max_chars: chunks.append(cur); cur = ""
+        cur += ("\n\n" if cur else "") + b
+    if cur: chunks.append(cur)
+    return chunks
+
+def cmd_scan(chunk_chars, batch_chars):
+    os.makedirs(INBOX, exist_ok=True); os.makedirs(WORK, exist_ok=True)
+    if not os.path.exists(os.path.join(LY, "index.json")): rebuild_index()   # 讓 App 在還沒有歌曲時也能正常顯示「尚無歌曲」
+    state = jload(STATE, {})
+    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*.txt")))
+    done, pending, plan = [], [], {}
+    for fn in txts:
+        md5 = md5_of(os.path.join(INBOX, fn))
+        st = state.get(fn)
+        if st and st.get("md5") == md5 and os.path.exists(os.path.join(LY, st.get("song", ""))): done.append(fn); continue
+        pending.append((fn, md5, "變動" if st else "新增"))
+    for old in glob.glob(os.path.join(WORK, "batch_*.md")): os.remove(old)
+    print("inbox 共 %d 個 txt：已轉換且未變動 %d（略過）、需轉換 %d" % (len(txts), len(done), len(pending)))
+    for fn, md5, why in pending: print("  [%s] %s" % (why, fn))
+    if not pending:
+        print("沒有需要轉換的歌詞。"); jdump(PLAN, {}); return
+    items = []  # (fn, part, total, text)
+    for fn, md5, _ in pending:
+        chunks = chunk_text(read_txt(os.path.join(INBOX, fn)), chunk_chars)
+        plan[fn] = {"md5": md5, "parts": len(chunks)}
+        for i, c in enumerate(chunks): items.append((fn, i + 1, len(chunks), c))
+    jdump(PLAN, plan)
+    tpl = open(os.path.join(LY, "ai_prompt.template.md"), encoding="utf-8").read()
+    cat = "\n".join("- %s：%s" % (i, re.sub(r"^單元 \d+：|^【S\d+】", "", t)) for i, t in load_grammar())
+    batches, cur, size = [], [], 0
+    for it in items:
+        if cur and size + len(it[3]) > batch_chars: batches.append(cur); cur, size = [], 0
+        cur.append(it); size += len(it[3])
+    if cur: batches.append(cur)
+    for bi, b in enumerate(batches, 1):
+        body = []
+        for fn, part, total, text in b:
+            a, t = split_name(fn)
+            body.append("#### 來源檔案：`%s`　（歌手：%s｜歌名：%s｜第 %d / %d 段）\n\n```text\n%s\n```" % (fn, a, t, part, total, text))
+        out = tpl.replace("{{CATALOG}}", cat).replace("{{LYRICS}}", "\n\n".join(body)).replace("{{BATCH}}", "%02d" % bi)
+        open(os.path.join(WORK, "batch_%02d.md" % bi), "w", encoding="utf-8").write(out)
+    print("\n已產生 %d 個批次檔：lyrics/work/batch_01.md ～ batch_%02d.md" % (len(batches), len(batches)))
+    print("下一步：把每個 batch 整份貼給 AI，回覆存成 lyrics/work/result_XX.json，再執行：\n  python3 add_lyrics.py --import lyrics/work/result_*.json")
+
+# ---------------------------------------------------------------- import
+def cmd_import(files):
+    plan = jload(PLAN, {})
+    if not plan: sys.exit("找不到轉換計畫（lyrics/work/plan.json）。請先執行 --scan。")
+    refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab()
+    os.makedirs(PARTS, exist_ok=True)
+    bad = 0
+    for f in files:
+        raw = open(f, encoding="utf-8").read().strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+        try: data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            print("❌ %s 不是合法 JSON：%s（請 AI 重新輸出，或請它從中斷處繼續）" % (os.path.basename(f), e)); bad += 1; continue
+        for p in (data.get("parts") if isinstance(data, dict) else None) or []:
+            src, part = p.get("source"), p.get("part")
+            tag = "%s 第 %s 段" % (src, part)
+            if src not in plan: print("❌ %s：不在本次轉換計畫內（來源檔名需與 batch 檔一致）" % tag); bad += 1; continue
+            if not isinstance(part, int) or not 1 <= part <= plan[src]["parts"]: print("❌ %s：段落編號不合法（應為 1～%d）" % (tag, plan[src]["parts"])); bad += 1; continue
+            errs, warns, unm = validate_lines(p.get("lines"), tag, refs_ok, vocab)
+            if errs:
+                for e in errs: print("❌", e)
+                bad += len(errs); continue
+            for w in warns[:5]: print("⚠️ ", w)
+            jdump(os.path.join(PARTS, "%s_%d.json" % (plan[src]["md5"], part)), {"source": src, "part": part, "lines": p["lines"], "unmatched": unm})
+            print("✓ 收到 %s（%d 行）" % (tag, len(p["lines"])))
+    state = jload(STATE, {}); finished = []
+    for src, info in plan.items():
+        have = [os.path.join(PARTS, "%s_%d.json" % (info["md5"], i)) for i in range(1, info["parts"] + 1)]
+        if not all(os.path.exists(h) for h in have): continue
+        lines, unm = [], 0
+        for h in have:
+            d = jload(h, None); lines += d["lines"]; unm += d.get("unmatched", 0)
+        for ln in lines: ln["ja"] = re.sub(r"\[[^\]]*\]", "", ln["ja"]).strip()   # 去掉原檔夾帶的 [振假名] 標注
+        artist, title = split_name(src)
+        sid = song_id(artist, title)
+        jdump(os.path.join(LY, sid + ".json"), {"id": sid, "artist": artist, "title": title, "lines": lines})
+        state[src] = {"md5": info["md5"], "song": sid + ".json"}
+        finished.append((src, len(lines), unm))
+        for h in have: os.remove(h)
+    jdump(STATE, state)
+    for src, n, unm in finished: print("✅ 完成《%s》：%d 行（單字庫未收錄 %d 個）" % (src, n, unm))
+    if finished: rebuild_index()
+    left = [s for s in plan if s not in {x[0] for x in finished}]
+    if left:
+        print("\n尚未完成（缺段落）：")
+        for s in left:
+            miss = [i for i in range(1, plan[s]["parts"] + 1) if not os.path.exists(os.path.join(PARTS, "%s_%d.json" % (plan[s]["md5"], i)))]
+            print("  %s：還缺第 %s 段" % (s, "、".join(map(str, miss))))
+    if bad: sys.exit(1)
+
+def cmd_install_example():
+    d = jload(os.path.join(LY, "example_song.json"), None)
+    if not d: sys.exit("找不到 lyrics/example_song.json")
+    d["id"] = song_id(d["artist"], d["title"])
+    errs, _, unm = validate_lines(d["lines"], "範例", {i for i, _ in load_grammar()}, load_vocab())  # 同時比對單字庫、補上單字 id
+    if errs: sys.exit("\n".join(errs))
+    jdump(os.path.join(LY, d["id"] + ".json"), d)
+    print("已安裝範例歌曲《%s》（刪除：移除 lyrics/%s.json 後執行 --rebuild-index）" % (d["title"], d["id"]))
+    rebuild_index()
+
+def cmd_validate(files):
+    """唯讀驗證 AI 回覆檔（不寫入任何資料），可安全地平行執行。"""
+    plan = jload(PLAN, {}); refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab(); bad = 0
+    for f in files:
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", open(f, encoding="utf-8").read().strip())
+        try: data = json.loads(raw)
+        except json.JSONDecodeError as e: print("❌ %s 不是合法 JSON：%s" % (os.path.basename(f), e)); bad += 1; continue
+        for p in data.get("parts") or []:
+            src, part = p.get("source"), p.get("part"); tag = "%s 第 %s 段" % (src, part)
+            if src not in plan or not isinstance(part, int) or not 1 <= part <= plan[src]["parts"]: print("❌ %s：source/part 與計畫不符" % tag); bad += 1; continue
+            errs, warns, unm = validate_lines(p.get("lines"), tag, refs_ok, vocab)
+            print("%s %s：%d 行，錯誤 %d、警告 %d、單字庫未收錄 %d" % ("✅" if not errs else "❌", tag, len(p.get("lines") or []), len(errs), len(warns), unm))
+            for e in errs: print("   ✗", e)
+            bad += len(errs)
+    sys.exit(1 if bad else 0)
+
+def cmd_status():
+    state = jload(STATE, {}); plan = jload(PLAN, {})
+    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*.txt")))
+    for fn in txts:
+        md5 = md5_of(os.path.join(INBOX, fn)); st = state.get(fn)
+        tag = "✅ 已轉換" if st and st["md5"] == md5 else ("🔁 內容已變動，需重轉" if st else "🆕 尚未轉換")
+        print("%s  %s" % (tag, fn))
+    print("共 %d 個 txt；歌曲 %d 首；待匯入計畫 %d 個檔" % (len(txts), len(state), len(plan)))
+
+def cmd_check():
+    refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab(); bad = 0
+    for fn in sorted(os.listdir(LY)):
+        if fn.startswith("s_") and fn.endswith(".json"):
+            d = jload(os.path.join(LY, fn), None)
+            e, w, u = validate_lines(d["lines"], d["title"], refs_ok, vocab)
+            print("%s %s《%s》：錯誤 %d、警告 %d、單字庫未收錄 %d" % ("✅" if not e else "❌", d["artist"], d["title"], len(e), len(w), u))
+            for x in e: print("   ✗", x)
+            bad += len(e)
+    sys.exit(1 if bad else 0)
+
+def main():
+    a = sys.argv[1:]
+    def opt(name, default):
+        return int(a[a.index(name) + 1]) if name in a else default
+    if "--scan" in a: return cmd_scan(opt("--chunk-chars", 1000), opt("--batch-chars", 2000))
+    if "--import" in a:
+        files = [x for x in a[a.index("--import") + 1:] if not x.startswith("--")]
+        return cmd_import(files) if files else sys.exit("請指定 AI 回覆檔，例如：--import lyrics/work/result_*.json")
+    if "--install-example" in a: return cmd_install_example()
+    if "--validate" in a:
+        return cmd_validate([x for x in a[a.index("--validate") + 1:] if not x.startswith("--")])
+    if "--status" in a: return cmd_status()
+    if "--check" in a: return cmd_check()
+    if "--rebuild-index" in a: return rebuild_index()
+    print(__doc__)
+
+if __name__ == "__main__":
+    main()

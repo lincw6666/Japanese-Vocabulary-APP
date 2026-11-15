@@ -28,6 +28,11 @@
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&display=swap');
         body { font-family: 'Noto Sans JP', 'Microsoft JhengHei', sans-serif; }
+        /* 分頁列：固定各 tab 寬度，超出時以常駐可見的細捲軸橫向滑動 */
+        .tab-scroll { scrollbar-width: thin; scrollbar-color: #94a3b8 #e2e8f0; }
+        .tab-scroll::-webkit-scrollbar { height: 8px; }
+        .tab-scroll::-webkit-scrollbar-track { background: #e2e8f0; }
+        .tab-scroll::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 4px; }
         .tab-btn.active { border-bottom: 4px solid #3b82f6; color: #3b82f6; font-weight: bold; }
     </style>
 </head>
@@ -88,6 +93,198 @@
             return a;
         };
         const BLANK = '（  ）';
+
+        // =====================================================================
+        // 🎵 歌詞學習：資料在 ./lyrics/（index.json ＋ 每首歌一個 JSON），以 fetch 讀取
+        //    （GitHub Pages 與地端伺服器皆可；新增歌曲 SOP 見 lyrics/README.md）
+        // =====================================================================
+        // 歌詞受著作權保護：此功能僅限地端（localhost / 127.0.0.1），GitHub Pages 上不顯示分頁也不載入資料
+        const LYRICS_LOCAL_ONLY = ['localhost', '127.0.0.1'].includes(location.hostname);
+        function LyricsModule(props) {
+            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio } = props;
+            const [index, setIndex] = useState(null);       // null=載入中, false=失敗, {songs:[]}
+            const [artist, setArtist] = useLocalState('lyricsArtist', '__all__');
+            const [songId, setSongId] = useLocalState('lyricsSong', '');
+            const [song, setSong] = useState(null);
+            const [songErr, setSongErr] = useState('');
+            // 記住閱讀位置（展開的行＋捲動位置）：跳去文法課程再回來時，仍停留在原本的畫面
+            const [actState, setActState] = useLocalState('lyricsActive', { s: '', i: null });
+            const active = actState.s === songId ? actState.i : null;
+            const setActive = (i) => setActState({ s: songId, i });
+            const restoredRef = React.useRef('');
+            const leavingRef = React.useRef(false); // 跳轉前已手動存好位置，之後的 scrollTo(0,0) 不可覆蓋
+            const cacheRef = React.useRef({});
+
+            const vocabIndex = useMemo(() => {
+                const m = {};
+                Object.keys(window.VOCAB_DB || {}).forEach(l => (window.VOCAB_DB[l] || []).forEach(w => { m[w.id] = w; }));
+                return m;
+            }, []);
+            const vocabByForm = useMemo(() => {
+                const m = {};
+                Object.values(vocabIndex).forEach(w => { const k = w.kanji + '|' + w.kana; if (!m[k]) m[k] = w; });
+                return m;
+            }, [vocabIndex]);
+            const G = window.GRAMMAR_DB;
+            const refTitle = (id) => {
+                const it = G && (G.vaultUnits.find(x => x.id === id) || G.scenarios.find(x => x.id === id));
+                return it ? it.title.replace(/^單元 \d+：/, '').replace(/^【S\d+】/, '') : '';
+            };
+
+            useEffect(() => {
+                fetch('lyrics/index.json').then(r => { if (r.status === 404) return { songs: [] }; if (!r.ok) throw new Error(r.status); return r.json(); }) // 404＝還沒轉換過任何歌曲
+                    .then(d => setIndex(d && d.songs ? d : { songs: [] })).catch(() => setIndex(false));
+            }, []);
+
+            const songs = (index && index.songs) || [];
+            const artists = useMemo(() => Array.from(new Set(songs.map(s => s.artist))).sort((a, b) => a.localeCompare(b, 'ja')), [songs]);
+            const shownSongs = songs.filter(s => artist === '__all__' || s.artist === artist);
+
+            useEffect(() => { // 作者換了而目前歌曲不在清單內 → 清空選擇
+                if (index && songId && !shownSongs.some(s => s.id === songId)) setSongId('');
+            }, [artist, index]);
+
+            useEffect(() => {
+                setSongErr('');
+                const meta = songs.find(s => s.id === songId);
+                if (!meta) { setSong(null); return; }
+                if (cacheRef.current[songId]) { setSong(cacheRef.current[songId]); return; }
+                setSong(null);
+                fetch('lyrics/' + encodeURIComponent(meta.file)).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+                    .then(d => { cacheRef.current[songId] = d; setSong(d); })
+                    .catch(() => setSongErr('讀取歌詞檔失敗：lyrics/' + meta.file));
+            }, [songId, index]);
+
+            // 持續記錄捲動位置（離開時也記一次）
+            useEffect(() => {
+                const save = () => { if (leavingRef.current) return; try { sessionStorage.setItem('lyricsScroll', JSON.stringify({ s: songId, y: window.scrollY })); } catch (e) {} };
+                window.addEventListener('scroll', save, { passive: true });
+                return () => { save(); window.removeEventListener('scroll', save); };
+            }, [songId]);
+            // 歌詞載入完成後還原捲動位置（每首歌每次進入只還原一次）
+            useEffect(() => {
+                if (!song || restoredRef.current === songId) return;
+                restoredRef.current = songId;
+                try {
+                    const sv = JSON.parse(sessionStorage.getItem('lyricsScroll') || 'null');
+                    if (sv && sv.s === songId && sv.y > 0) requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, sv.y)));
+                } catch (e) {}
+            }, [song, songId]);
+
+            const goCourse = (id) => {
+                try { sessionStorage.setItem('lyricsScroll', JSON.stringify({ s: songId, y: window.scrollY })); } catch (e) {}
+                leavingRef.current = true;
+                try {
+                    localStorage.setItem('grammarCourseKind', JSON.stringify(id.charAt(0) === 'S' ? 'S' : 'U'));
+                    localStorage.setItem('grammarCourseId', JSON.stringify(id));
+                } catch (e) {}
+                if (stopCurrentAudio) stopCurrentAudio();
+                setCurrentTab('grammar_course');
+                window.scrollTo(0, 0);
+            };
+
+            const selCls = 'w-full p-3 pr-8 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer';
+
+            const renderDetail = (ln) => {
+                const seen = {};
+                const words = (ln.words || []).filter(w => { const k = (w.id || '') + '|' + w.kanji + '|' + w.kana; if (seen[k]) return false; seen[k] = 1; return true; });
+                return (
+                    <div className="mt-3 pt-3 border-t border-slate-100 text-left" onClick={(e) => e.stopPropagation()}>
+                        <div className="text-sm text-slate-500">{ln.kana}</div>
+                        <div className="text-sm font-bold text-slate-700 mt-0.5">{ln.zh}</div>
+                        {ln.note && <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-700 rounded-lg p-2 mt-2">📝 {ln.note}</div>}
+
+                        <div className="text-xs font-bold text-slate-600 mt-4 mb-1"><i className="fas fa-search mr-1 text-indigo-500"></i>文法解析</div>
+                        {(!ln.grammar || ln.grammar.length === 0) ? <div className="text-xs text-slate-400">本句無特別需要拆解的文法。</div> : ln.grammar.map((g, i) => (
+                            <div key={i} className="bg-slate-50 border border-slate-100 rounded-lg p-2.5 mb-2">
+                                <div className="text-sm font-bold text-slate-800">{g.point}</div>
+                                <div className="text-xs text-slate-600 mt-1 whitespace-pre-wrap leading-relaxed">{g.explain}</div>
+                                {g.refs && g.refs.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 mt-2">{g.refs.map(r => (
+                                        <button key={r} onClick={() => goCourse(r)} className="text-[11px] bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-lg px-2 py-0.5 font-bold active:scale-95">
+                                            📖 {r} {refTitle(r).slice(0, 16)}
+                                        </button>
+                                    ))}</div>
+                                )}
+                            </div>
+                        ))}
+
+                        <div className="text-xs font-bold text-slate-600 mt-4 mb-1"><i className="fas fa-book mr-1 text-blue-500"></i>關聯單字（不受側邊欄級別限制，全部列出）</div>
+                        {words.length === 0 ? <div className="text-xs text-slate-400">無。</div> : (
+                            <div className="flex flex-wrap gap-2">{words.map((w, i) => {
+                                const v = w.id ? vocabIndex[w.id] : (vocabByForm[w.kanji + '|' + w.kana] || null); // 沒有 id 時以「漢字＋讀音」現場比對
+                                if (v) {
+                                    const lvl = v.id.split('_')[0];
+                                    const off = selectedLevels.indexOf(lvl) < 0;
+                                    return (
+                                        <button key={i} onClick={() => speakWord(v, false)} className={`text-xs border rounded-lg px-2 py-1 text-left active:scale-95 ${off ? 'bg-amber-50 border-amber-200 hover:bg-amber-100' : 'bg-slate-50 border-slate-200 hover:bg-blue-50'}`}>
+                                            <span className="font-bold text-slate-800">{v.kanji}</span> <span className="text-slate-500">（{v.kana}）</span>
+                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{lvl}{off ? '・級別未勾選' : ''}</span>
+                                        </button>
+                                    );
+                                }
+                                return (
+                                    <div key={i} className="text-xs border border-dashed border-slate-300 bg-white rounded-lg px-2 py-1">
+                                        <span className="font-bold text-slate-800">{w.kanji}</span> <span className="text-slate-500">（{w.kana}）</span>
+                                        <span className="text-blue-600"> {w.meaning}</span> <span className="text-[10px] text-slate-400">單字庫未收錄・無語音</span>
+                                    </div>
+                                );
+                            })}</div>
+                        )}
+                    </div>
+                );
+            };
+
+            return (
+                <div className="flex flex-col flex-1">
+                    <div className="mb-3 flex gap-2">
+                        <select value={artist} onChange={(e) => setArtist(e.target.value)} className={selCls} style={{ flex: '1 1 0%', minWidth: 0 }}>
+                            <option value="__all__">不限定作者</option>
+                            {artists.map(a => <option key={a} value={a}>{a}</option>)}
+                        </select>
+                        <select value={songId} onChange={(e) => setSongId(e.target.value)} className={selCls} style={{ flex: '3 1 0%', minWidth: 0 }}>
+                            <option value="">請選擇歌曲…</option>
+                            {shownSongs.map(s => <option key={s.id} value={s.id}>{artist === '__all__' ? s.title + '　—　' + s.artist : s.title}</option>)}
+                        </select>
+                    </div>
+
+                    {index === null && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入歌曲清單…</div>}
+                    {index === false && (
+                        <div className="bg-white p-6 rounded-2xl shadow-sm text-center text-slate-500">
+                            <i className="fas fa-exclamation-triangle text-3xl text-amber-400 mb-3"></i>
+                            <p className="font-bold">讀不到 lyrics/index.json</p>
+                            <p className="text-sm mt-1">請用 serve_local.py（或任何地端伺服器）開啟，並依 lyrics/README.md 轉換歌詞（直接雙擊 index.html 的 file:// 無法讀取）。</p>
+                        </div>
+                    )}
+                    {index && songs.length === 0 && <div className="text-center text-slate-400 text-sm mt-10">還沒有歌曲：把歌詞 txt 放進 lyrics/inbox/ 後，依 lyrics/README.md 轉換。</div>}
+                    {index && songs.length > 0 && !songId && <div className="text-center text-slate-400 text-sm mt-10">請先選擇作者與歌曲。</div>}
+                    {songErr && <div className="text-center text-red-500 text-sm mt-6">{songErr}</div>}
+                    {songId && !song && !songErr && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入歌詞…</div>}
+
+                    {song && (
+                        <div className="pb-24">
+                            <div className="text-center mb-3">
+                                <div className="text-base font-bold text-slate-800">{song.title}</div>
+                                <div className="text-xs text-slate-400">{song.artist}　·　點擊歌詞查看解析</div>
+                            </div>
+                            {song.lines.map((ln, i) => {
+                                const showSec = ln.section && (i === 0 || song.lines[i - 1].section !== ln.section);
+                                const open = active === i;
+                                return (
+                                    <React.Fragment key={i}>
+                                        {showSec && <div className="text-[11px] font-bold text-indigo-500 mt-4 mb-1 px-1">{ln.section}</div>}
+                                        <div onClick={() => setActive(open ? null : i)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
+                                            <div className="text-base font-bold text-slate-800 leading-relaxed">{ln.ja}</div>
+                                            {open && renderDetail(ln)}
+                                        </div>
+                                    </React.Fragment>
+                                );
+                            })}
+                        </div>
+                    )}
+                </div>
+            );
+        }
 
         function GrammarModule(props) {
             if (!window.GRAMMAR_DB || !window.ConjugationEngine) {
@@ -724,7 +921,7 @@
                 } catch(e) {}
                 return availableLevels.length > 0 ? [availableLevels[availableLevels.length-1]] : [];
             });
-            const [currentTab, setCurrentTab] = useState(() => localStorage.getItem('currentTab') || 'study');
+            const [currentTab, setCurrentTab] = useState(() => { const t = localStorage.getItem('currentTab') || 'study'; return (t === 'lyrics' && !LYRICS_LOCAL_ONLY) ? 'study' : t; });
 
             useEffect(() => localStorage.setItem('vocabLevels', JSON.stringify(selectedLevels)), [selectedLevels]);
             useEffect(() => localStorage.setItem('currentTab', currentTab), [currentTab]);
@@ -1978,18 +2175,19 @@
                             </div>
 
                             {/* 👉 修改：加入側邊欄按鈕，並重新排列 Tab */}
-                            <div className="flex border-t items-stretch bg-slate-50 overflow-x-auto">
+                            <div className="flex border-t items-stretch bg-slate-50 overflow-x-auto tab-scroll">
                                 <button
                                     onClick={() => setShowSidebar(true)}
                                     className="w-14 flex-shrink-0 bg-blue-600 text-white flex items-center justify-center hover:bg-blue-700 transition-colors shadow-inner"
                                 >
                                     <i className="fas fa-cog text-xl"></i>
                                 </button>
-                                <button onClick={() => setCurrentTab('study')} className={`flex-1 min-w-fit px-3 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'study' ? 'active bg-white' : 'text-slate-500'}`}>學習模式</button>
-                                <button onClick={() => setCurrentTab('listening')} className={`flex-1 min-w-fit px-3 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'listening' ? 'active bg-white' : 'text-slate-500'}`}>聽力模式</button>
-                                <button onClick={() => setCurrentTab('exam_setup')} className={`flex-1 min-w-fit px-3 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('exam') ? 'active bg-white' : 'text-slate-500'}`}>考試模式</button>
-                                <button onClick={() => setCurrentTab('grammar_course')} className={`flex-1 min-w-fit px-3 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'grammar_course' ? 'active bg-white' : 'text-slate-500'}`}>🏯 文法課程</button>
-                                <button onClick={() => setCurrentTab(currentTab === 'grammar_exam' ? 'grammar_exam' : 'grammar_exam_setup')} className={`flex-1 min-w-fit px-3 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('grammar_exam') ? 'active bg-white' : 'text-slate-500'}`}>✍️ 文法測驗</button>
+                                <button onClick={() => setCurrentTab('study')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'study' ? 'active bg-white' : 'text-slate-500'}`}>學習模式</button>
+                                <button onClick={() => setCurrentTab('listening')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'listening' ? 'active bg-white' : 'text-slate-500'}`}>聽力模式</button>
+                                <button onClick={() => setCurrentTab('exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('exam') ? 'active bg-white' : 'text-slate-500'}`}>考試模式</button>
+                                <button onClick={() => setCurrentTab('grammar_course')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'grammar_course' ? 'active bg-white' : 'text-slate-500'}`}>🏯 文法課程</button>
+                                <button onClick={() => setCurrentTab(currentTab === 'grammar_exam' ? 'grammar_exam' : 'grammar_exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('grammar_exam') ? 'active bg-white' : 'text-slate-500'}`}>✍️ 文法測驗</button>
+                                {LYRICS_LOCAL_ONLY && <button onClick={() => setCurrentTab('lyrics')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'lyrics' ? 'active bg-white' : 'text-slate-500'}`}>🎵 歌詞學習</button>}
                             </div>
                         </div>
 
@@ -2854,6 +3052,15 @@
                                     </div>
                                 );
                             })()}
+
+                            {LYRICS_LOCAL_ONLY && currentTab === 'lyrics' && (
+                                <LyricsModule
+                                    selectedLevels={selectedLevels}
+                                    speakWord={speak}
+                                    setCurrentTab={setCurrentTab}
+                                    stopCurrentAudio={stopCurrentAudio}
+                                />
+                            )}
 
                             {currentTab.startsWith('grammar') && (
                                 <GrammarModule
