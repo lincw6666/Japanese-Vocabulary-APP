@@ -51,16 +51,28 @@ def load_grammar():
     return [(x["id"], x["title"]) for x in g["scenarios"]] + [(x["id"], x["title"]) for x in g["vaultUnits"]]
 
 def load_vocab():
-    by_kk, by_k, by_kana = {}, {}, {}
+    by_kk, by_k, by_kana, by_id = {}, {}, {}, {}
     for lvl in ["N5", "N4", "N3", "N2", "N1"]:
         p = os.path.join(BASE, "vocab_%s.js" % lvl)
         if not os.path.exists(p): continue
         t = open(p, encoding="utf-8").read()
         for w in json.loads(t[t.index("["):t.rindex("]") + 1]):
+            by_id[w["id"]] = w
             by_kk.setdefault((w["kanji"], w["kana"]), w["id"])
             by_k.setdefault(w["kanji"], []).append(w["id"])
             by_kana.setdefault(w["kana"], []).append(w["id"])
-    return by_kk, by_k, by_kana
+    return by_kk, by_k, by_kana, by_id
+
+# 同音但不同詞、②規則會誤配的組合（經人工檢查）：不配對，改當「單字庫缺少的詞」處理
+ALIASES = {}
+FUZZY_DENY = {("もの", "もの"), ("どうか", "どうか"), ("嗚呼", "ああ")}
+
+def to_hira(t):
+    return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in t)
+
+def load_aliases():
+    """lyrics/word_aliases.json：{"想う|おもう": "思う|おもう", ...} 把異體寫法統一成單字庫的標準寫法（不含歌詞，可進 git）。"""
+    return jload(os.path.join(LY, "word_aliases.json"), {})
 
 def song_id(artist, title):
     return "s_" + hashlib.sha1((artist + "\n" + title).encode("utf-8")).hexdigest()[:8]
@@ -77,7 +89,7 @@ def rebuild_index():
 
 def validate_lines(lines, tag0, refs_ok, vocab):
     errs, warns, unmatched = [], [], 0
-    by_kk, by_k, by_kana = vocab
+    by_kk, by_k, by_kana, vocab_by_id = vocab
     if not isinstance(lines, list) or not lines: return ["%s lines 必須是非空陣列" % tag0], warns, 0
     for i, ln in enumerate(lines):
         tag = "%s 第 %d 行" % (tag0, i + 1)
@@ -93,10 +105,13 @@ def validate_lines(lines, tag0, refs_ok, vocab):
                 if r not in refs_ok: errs.append("%s 文法章節 %s 不存在（只能用 S01~S08、U01~U39）" % (tag, r))
         for w in ln.get("words") or []:
             if not (w.get("kanji") and w.get("kana") and w.get("meaning")): errs.append("%s 有單字缺 kanji/kana/meaning：%s" % (tag, w)); continue
-            wid = by_kk.get((w["kanji"], w["kana"]))
-            if not wid:
-                c = by_k.get(w["kanji"]) or by_kana.get(w["kanji"]) or by_kana.get(w["kana"]) or []
-                wid = c[0] if len(c) == 1 else None
+            w["kana"] = to_hira(w["kana"])                      # 單字庫的 kana 一律是平假名（外來語也是：ドア→どあ）
+            al = ALIASES.get(w["kanji"] + "|" + w["kana"])
+            if al: w["kanji"], w["kana"] = al.split("|")        # 異體寫法 → 標準寫法
+            wid = by_kk.get((w["kanji"], w["kana"]))   # ① 「漢字＋讀音」完全一致
+            if not wid and (w["kanji"], w["kana"]) not in FUZZY_DENY:   # ② 讀音相同且「其中一邊是純假名寫法」（良い↔いい、出来る↔できる、僕↔ぼく），且候選唯一
+                c = [i for i in by_kana.get(w["kana"], []) if vocab_by_id[i]["kanji"] == w["kana"] or w["kanji"] == w["kana"]]
+                wid = c[0] if len(set(c)) == 1 else None   # 兩邊都是漢字（様 vs 酔う）或有多個同音候選 → 不配對
             if wid: w["id"] = wid
             else: w.pop("id", None); unmatched += 1
     return errs, warns, unmatched
@@ -218,6 +233,19 @@ def cmd_install_example():
     print("已安裝範例歌曲《%s》（刪除：移除 lyrics/%s.json 後執行 --rebuild-index）" % (d["title"], d["id"]))
     rebuild_index()
 
+def cmd_rematch():
+    """重新比對所有已轉換歌曲的單字（單字庫有增修後執行）：先清掉舊 id 再依「漢字＋讀音」完全一致重配。"""
+    refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab(); tot = unm = 0
+    for fn in sorted(os.listdir(LY)):
+        if fn.startswith("s_") and fn.endswith(".json"):
+            d = jload(os.path.join(LY, fn), None)
+            for ln in d["lines"]:
+                for w in ln.get("words") or []: w.pop("id", None)
+            e, _, u = validate_lines(d["lines"], d["title"], refs_ok, vocab)
+            jdump(os.path.join(LY, fn), d); tot += sum(len(l.get("words") or []) for l in d["lines"]); unm += u
+            print("%s《%s》：未收錄 %d" % (d["artist"], d["title"], u))
+    print("共 %d 個單字項目，其中未收錄 %d" % (tot, unm))
+
 def cmd_validate(files):
     """唯讀驗證 AI 回覆檔（不寫入任何資料），可安全地平行執行。"""
     plan = jload(PLAN, {}); refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab(); bad = 0
@@ -255,6 +283,8 @@ def cmd_check():
     sys.exit(1 if bad else 0)
 
 def main():
+    global ALIASES
+    ALIASES = load_aliases()
     a = sys.argv[1:]
     def opt(name, default):
         return int(a[a.index(name) + 1]) if name in a else default
@@ -263,6 +293,7 @@ def main():
         files = [x for x in a[a.index("--import") + 1:] if not x.startswith("--")]
         return cmd_import(files) if files else sys.exit("請指定 AI 回覆檔，例如：--import lyrics/work/result_*.json")
     if "--install-example" in a: return cmd_install_example()
+    if "--rematch" in a: return cmd_rematch()
     if "--validate" in a:
         return cmd_validate([x for x in a[a.index("--validate") + 1:] if not x.startswith("--")])
     if "--status" in a: return cmd_status()
