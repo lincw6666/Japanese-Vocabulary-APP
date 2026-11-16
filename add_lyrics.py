@@ -9,7 +9,7 @@
   3. 把每個 batch_XX.md 整份貼給 AI，把 AI 回覆存成 lyrics/work/result_XX.json
   4. python3 add_lyrics.py --import lyrics/work/result_*.json
        → 驗證、比對單字庫、寫入 lyrics/、更新 index.json 與 MD5 紀錄
-  其他：--install-example 安裝內建自創範例歌曲（試用畫面）；--status 看進度；--check 驗證所有歌曲；--rebuild-index 重建 index.json
+  其他：--missing-words 列出歌詞用到但單字庫缺少的詞（供補單字庫）；--rematch 單字庫更新後重新比對；--install-example 安裝內建自創範例歌曲（試用畫面）；--status 看進度；--check 驗證所有歌曲；--rebuild-index 重建 index.json
 只需要 Python 標準函式庫。"""
 import glob, hashlib, json, os, re, sys
 
@@ -138,7 +138,7 @@ def cmd_scan(chunk_chars, batch_chars):
     os.makedirs(INBOX, exist_ok=True); os.makedirs(WORK, exist_ok=True)
     if not os.path.exists(os.path.join(LY, "index.json")): rebuild_index()   # 讓 App 在還沒有歌曲時也能正常顯示「尚無歌曲」
     state = jload(STATE, {})
-    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*.txt")))
+    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*")) if p.lower().endswith((".txt", ".md")))
     done, pending, plan = [], [], {}
     for fn in txts:
         md5 = md5_of(os.path.join(INBOX, fn))
@@ -205,7 +205,7 @@ def cmd_import(files):
         lines, unm = [], 0
         for h in have:
             d = jload(h, None); lines += d["lines"]; unm += d.get("unmatched", 0)
-        for ln in lines: ln["ja"] = re.sub(r"\[[^\]]*\]", "", ln["ja"]).strip()   # 去掉原檔夾帶的 [振假名] 標注
+        for ln in lines: ln["ja"] = re.sub(r"([\u4e00-\u9fff々ァ-ヶー]+)（[ぁ-ゖー]+）", r"\1", re.sub(r"\[[^\]]*\]", "", ln["ja"])).strip()   # 去掉原檔夾帶的 [振假名] 與 漢字（ふりがな）標注
         artist, title = split_name(src)
         sid = song_id(artist, title)
         jdump(os.path.join(LY, sid + ".json"), {"id": sid, "artist": artist, "title": title, "lines": lines})
@@ -246,6 +246,33 @@ def cmd_rematch():
             print("%s《%s》：未收錄 %d" % (d["artist"], d["title"], u))
     print("共 %d 個單字項目，其中未收錄 %d" % (tot, unm))
 
+def cmd_missing_words(n_batches=0):
+    """列出「歌詞用到、但單字庫沒有」的單字，依讀音分組後寫成 lyrics/work/vocab_in_NN.json（異體寫法會落在同一批）。"""
+    for old in glob.glob(os.path.join(WORK, "vocab_in_*.json")) + glob.glob(os.path.join(WORK, "vocab_out_*.json")): os.remove(old)
+    miss = {}
+    for fn in sorted(os.listdir(LY)):
+        if fn.startswith("s_") and fn.endswith(".json"):
+            d = jload(os.path.join(LY, fn), None)
+            for ln in d["lines"]:
+                for w in ln.get("words") or []:
+                    if "id" not in w:
+                        e = miss.setdefault((w["kanji"], w["kana"]), {"kanji": w["kanji"], "kana": w["kana"], "meanings": set(), "ctx": []})
+                        e["meanings"].add(w["meaning"])
+                        if len(e["ctx"]) < 2: e["ctx"].append(ln["ja"])
+    items = sorted(miss.values(), key=lambda e: (e["kana"], e["kanji"]))
+    for e in items: e["meanings"] = sorted(e["meanings"])
+    if not items: print("沒有缺少的單字。"); return
+    n = n_batches or max(1, -(-len(items) // 70))
+    groups = {}
+    for e in items: groups.setdefault(e["kana"], []).append(e)
+    per = len(items) / n; batches = [[] for _ in range(n)]; cur = cnt = 0
+    for g in groups.values():
+        if cnt >= per * (cur + 1) and cur < n - 1: cur += 1
+        batches[cur] += g; cnt += len(g)
+    batches = [b for b in batches if b]
+    for i, b in enumerate(batches, 1): jdump(os.path.join(WORK, "vocab_in_%02d.json" % i), b)
+    print("缺少的單字 %d 個（不重複），已分成 %d 批：lyrics/work/vocab_in_01.json ～ vocab_in_%02d.json" % (len(items), len(batches), len(batches)))
+
 def cmd_validate(files):
     """唯讀驗證 AI 回覆檔（不寫入任何資料），可安全地平行執行。"""
     plan = jload(PLAN, {}); refs_ok = {i for i, _ in load_grammar()}; vocab = load_vocab(); bad = 0
@@ -264,7 +291,7 @@ def cmd_validate(files):
 
 def cmd_status():
     state = jload(STATE, {}); plan = jload(PLAN, {})
-    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*.txt")))
+    txts = sorted(os.path.basename(p) for p in glob.glob(os.path.join(INBOX, "*")) if p.lower().endswith((".txt", ".md")))
     for fn in txts:
         md5 = md5_of(os.path.join(INBOX, fn)); st = state.get(fn)
         tag = "✅ 已轉換" if st and st["md5"] == md5 else ("🔁 內容已變動，需重轉" if st else "🆕 尚未轉換")
@@ -293,6 +320,7 @@ def main():
         files = [x for x in a[a.index("--import") + 1:] if not x.startswith("--")]
         return cmd_import(files) if files else sys.exit("請指定 AI 回覆檔，例如：--import lyrics/work/result_*.json")
     if "--install-example" in a: return cmd_install_example()
+    if "--missing-words" in a: return cmd_missing_words()
     if "--rematch" in a: return cmd_rematch()
     if "--validate" in a:
         return cmd_validate([x for x in a[a.index("--validate") + 1:] if not x.startswith("--")])
