@@ -77,12 +77,63 @@ def load_aliases():
 def song_id(artist, title):
     return "s_" + hashlib.sha1((artist + "\n" + title).encode("utf-8")).hexdigest()[:8]
 
+def compute_difficulty(lines):
+    """依客觀語言指標計算歌曲難度，回傳 (difficulty, score)。
+    維度（滿分 100）：
+      1. 不重複單字平均 JLPT 權重 (N5=1..N1=5)  0~40 分
+      2. 高階詞彙 (N1+N2) 佔比                   0~25 分
+      3. 原句漢字密度                            0~15 分
+      4. 進階文法 (U28~U39) 佔比                 0~10 分
+      5. 不重複單字總量                          0~10 分
+    門檻：<40 Easy / 40~67.9 Medium / >=68 Hard
+    """
+    lvl_w = {"N5": 1, "N4": 2, "N3": 3, "N2": 4, "N1": 5}
+    u_lvls = {"N5": 0, "N4": 0, "N3": 0, "N2": 0, "N1": 0, "UNM": 0}
+    seen_words = set()
+    total_chars = kanji_chars = tot_g = adv_g = 0
+    for ln in lines or []:
+        ja = ln.get("ja") or ""
+        total_chars += len(ja)
+        kanji_chars += len(re.findall(r"[\u4e00-\u9fff々]", ja))
+        for g in ln.get("grammar") or []:
+            tot_g += 1
+            if any(r.startswith("U") and int(r[1:]) >= 28 for r in (g.get("refs") or [])):
+                adv_g += 1
+        for w in ln.get("words") or []:
+            key = (w.get("kanji", ""), w.get("kana", ""))
+            if key in seen_words:
+                continue
+            seen_words.add(key)
+            wid = w.get("id") or ""
+            lvl = wid.split("_")[0] if "_" in wid else "UNM"
+            u_lvls[lvl if lvl in lvl_w else "UNM"] += 1
+    u_tot = sum(u_lvls.values()) or 1
+    matched = sum(u_lvls[k] for k in lvl_w) or 1
+    w_score = sum(u_lvls[k] * lvl_w[k] for k in lvl_w) / matched
+    n1_2_ratio = (u_lvls["N1"] + u_lvls["N2"]) / u_tot
+    kanji_ratio = kanji_chars / (total_chars or 1)
+    adv_g_ratio = adv_g / (tot_g or 1)
+
+    p_vocab = max(0.0, min(1.0, (w_score - 1.8) / 1.1)) * 40
+    p_upper = max(0.0, min(1.0, (n1_2_ratio - 0.10) / 0.24)) * 25
+    p_kanji = max(0.0, min(1.0, (kanji_ratio - 0.18) / 0.20)) * 15
+    p_gram = max(0.0, min(1.0, (adv_g_ratio - 0.10) / 0.25)) * 10
+    p_vol = max(0.0, min(1.0, (len(seen_words) - 60) / 80)) * 10
+    score = round(p_vocab + p_upper + p_kanji + p_gram + p_vol, 1)
+    diff = "Easy" if score < 40 else ("Medium" if score < 68 else "Hard")
+    return diff, score
+
 def rebuild_index():
     songs = []
     for fn in sorted(os.listdir(LY)):
         if fn.startswith("s_") and fn.endswith(".json"):
-            d = jload(os.path.join(LY, fn), None)
-            songs.append({"id": d["id"], "artist": d["artist"], "title": d["title"], "file": fn, "lines": len(d["lines"])})
+            p = os.path.join(LY, fn)
+            d = jload(p, None)
+            diff, score = compute_difficulty(d.get("lines"))
+            if d.get("difficulty") != diff or d.get("difficultyScore") != score:
+                d["difficulty"], d["difficultyScore"] = diff, score
+                jdump(p, d)
+            songs.append({"id": d["id"], "artist": d["artist"], "title": d["title"], "file": fn, "lines": len(d["lines"]), "difficulty": diff, "difficultyScore": score})
     songs.sort(key=lambda s: (s["artist"], s["title"]))
     jdump(os.path.join(LY, "index.json"), {"songs": songs})
     print("index.json 已更新：%d 首" % len(songs))
@@ -245,6 +296,7 @@ def cmd_rematch():
             jdump(os.path.join(LY, fn), d); tot += sum(len(l.get("words") or []) for l in d["lines"]); unm += u
             print("%s《%s》：未收錄 %d" % (d["artist"], d["title"], u))
     print("共 %d 個單字項目，其中未收錄 %d" % (tot, unm))
+    rebuild_index()
 
 def cmd_missing_words(n_batches=0):
     """列出「歌詞用到、但單字庫沒有」的單字，依讀音分組後寫成 lyrics/work/vocab_in_NN.json（異體寫法會落在同一批）。"""
@@ -304,7 +356,8 @@ def cmd_check():
         if fn.startswith("s_") and fn.endswith(".json"):
             d = jload(os.path.join(LY, fn), None)
             e, w, u = validate_lines(d["lines"], d["title"], refs_ok, vocab)
-            print("%s %s《%s》：錯誤 %d、警告 %d、單字庫未收錄 %d" % ("✅" if not e else "❌", d["artist"], d["title"], len(e), len(w), u))
+            diff, sc = compute_difficulty(d.get("lines"))
+            print("%s [%s %.1f] %s《%s》：錯誤 %d、警告 %d、單字庫未收錄 %d" % ("✅" if not e else "❌", diff, sc, d["artist"], d["title"], len(e), len(w), u))
             for x in e: print("   ✗", x)
             bad += len(e)
     sys.exit(1 if bad else 0)

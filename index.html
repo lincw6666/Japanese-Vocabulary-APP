@@ -107,6 +107,8 @@
             const [songId, setSongId] = useLocalState('lyricsSong', '');
             const [song, setSong] = useState(null);
             const [songErr, setSongErr] = useState('');
+            const [songMenuOpen, setSongMenuOpen] = useState(false);
+            const songMenuRef = React.useRef(null);
             // 記住閱讀位置（展開的行＋捲動位置）：跳去文法課程再回來時，仍停留在原本的畫面
             const [actState, setActState] = useLocalState('lyricsActive', { s: '', i: null });
             const active = actState.s === songId ? actState.i : null;
@@ -139,6 +141,23 @@
             const songs = (index && index.songs) || [];
             const artists = useMemo(() => Array.from(new Set(songs.map(s => s.artist))).sort((a, b) => a.localeCompare(b, 'ja')), [songs]);
             const shownSongs = songs.filter(s => artist === '__all__' || s.artist === artist);
+            const selectedMeta = songs.find(s => s.id === songId);
+            const renderDiffBadge = (diff) => !diff ? null : (
+                <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border flex-shrink-0 leading-tight ${
+                    diff === 'Easy' ? 'bg-emerald-100 text-emerald-700 border-emerald-200' :
+                    diff === 'Medium' ? 'bg-orange-100 text-orange-700 border-orange-200' :
+                    'bg-red-100 text-red-700 border-red-200'
+                }`}>{diff}</span>
+            );
+
+            useEffect(() => {
+                if (!songMenuOpen) return;
+                const onDown = (e) => { if (songMenuRef.current && !songMenuRef.current.contains(e.target)) setSongMenuOpen(false); };
+                const onKey = (e) => { if (e.key === 'Escape') setSongMenuOpen(false); };
+                document.addEventListener('pointerdown', onDown);
+                document.addEventListener('keydown', onKey);
+                return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+            }, [songMenuOpen]);
 
             useEffect(() => { // 作者換了而目前歌曲不在清單內 → 清空選擇
                 if (index && songId && !shownSongs.some(s => s.id === songId)) setSongId('');
@@ -237,15 +256,41 @@
 
             return (
                 <div className="flex flex-col flex-1">
-                    <div className="mb-3 flex gap-2">
-                        <select value={artist} onChange={(e) => setArtist(e.target.value)} className={selCls} style={{ flex: '1 1 0%', minWidth: 0 }}>
+                    <div className="mb-3 flex gap-2 items-stretch">
+                        <select value={artist} onChange={(e) => { setArtist(e.target.value); setSongMenuOpen(false); }} className={selCls} style={{ flex: '1 1 0%', minWidth: 0 }}>
                             <option value="__all__">不限定作者</option>
                             {artists.map(a => <option key={a} value={a}>{a}</option>)}
                         </select>
-                        <select value={songId} onChange={(e) => setSongId(e.target.value)} className={selCls} style={{ flex: '3 1 0%', minWidth: 0 }}>
-                            <option value="">請選擇歌曲…</option>
-                            {shownSongs.map(s => <option key={s.id} value={s.id}>{artist === '__all__' ? s.title + '　—　' + s.artist : s.title}</option>)}
-                        </select>
+                        <div ref={songMenuRef} className="relative" style={{ flex: '3 1 0%', minWidth: 0 }}>
+                            <button type="button" onClick={() => setSongMenuOpen(o => !o)} className="w-full h-full px-3 py-2.5 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer flex items-center justify-between gap-2 text-left">
+                                {selectedMeta ? (
+                                    <span className="flex items-center gap-2 min-w-0 flex-1">
+                                        <span className="truncate">{selectedMeta.title}</span>
+                                        {renderDiffBadge(selectedMeta.difficulty)}
+                                        {artist === '__all__' && <span className="text-xs text-slate-400 font-normal truncate hidden sm:inline">— {selectedMeta.artist}</span>}
+                                    </span>
+                                ) : (
+                                    <span className="text-slate-500 truncate">請選擇歌曲…</span>
+                                )}
+                                <i className={`fas fa-chevron-down text-[11px] text-slate-400 flex-shrink-0 transition-transform ${songMenuOpen ? 'rotate-180' : ''}`}></i>
+                            </button>
+                            {songMenuOpen && (
+                                <div className="absolute left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-80 overflow-y-auto py-1">
+                                    {shownSongs.length === 0 ? (
+                                        <div className="px-3 py-2 text-xs text-slate-400">沒有歌曲</div>
+                                    ) : shownSongs.map(s => (
+                                        <button type="button" key={s.id} onClick={() => { setSongId(s.id); setSongMenuOpen(false); }}
+                                            className={`w-full px-3 py-2.5 text-left text-sm flex items-center justify-between gap-2 hover:bg-blue-50 transition-colors cursor-pointer ${s.id === songId ? 'bg-blue-50/80 font-bold text-blue-700' : 'text-slate-700 font-medium'}`}>
+                                            <span className="flex items-center gap-2 min-w-0 flex-1">
+                                                <span className="truncate">{s.title}</span>
+                                                {renderDiffBadge(s.difficulty)}
+                                            </span>
+                                            {artist === '__all__' && <span className="text-xs text-slate-400 font-normal flex-shrink-0">{s.artist}</span>}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
                     </div>
 
                     {index === null && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入歌曲清單…</div>}
