@@ -452,6 +452,22 @@
             // ---------- 課程狀態 ----------
             const [courseKind, setCourseKind] = useLocalState('grammarCourseKind', 'S');
             const [courseId, setCourseId] = useLocalState('grammarCourseId', 'S01');
+            // 自訂下拉選單（原生 <select> 的選項無法上色，改用與歌詞頁相同的做法，讓 N5~N1 徽章有底色）
+            const [courseMenuOpen, setCourseMenuOpen] = useState(false);
+            const courseMenuRef = React.useRef(null);
+            const courseListRef = React.useRef(null);
+            const courseSelRef = React.useRef(null);
+            useEffect(() => {
+                if (!courseMenuOpen) return;
+                const scrollToCurrent = () => { const l = courseListRef.current, it = courseSelRef.current; if (l && it) l.scrollTop = Math.max(0, it.offsetTop - l.clientHeight / 2 + it.clientHeight / 2); }; // 開啟時捲到目前單元
+                scrollToCurrent();
+                const raf = requestAnimationFrame(scrollToCurrent); // 首次開啟時版面可能尚未穩定，下一幀再校正一次
+                const onDown = (e) => { if (courseMenuRef.current && !courseMenuRef.current.contains(e.target)) setCourseMenuOpen(false); };
+                const onKey = (e) => { if (e.key === 'Escape') setCourseMenuOpen(false); };
+                document.addEventListener('pointerdown', onDown);
+                document.addEventListener('keydown', onKey);
+                return () => { cancelAnimationFrame(raf); document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+            }, [courseMenuOpen]);
             const items = courseKind === 'S' ? G.scenarios : G.vaultUnits;
             const current = items.find(x => x.id === courseId) || items[0];
 
@@ -717,14 +733,30 @@
                             ))}
                         </div>
                         <div className="text-xs text-slate-500 mb-1 px-1">{courseKind === 'S' ? '情境' : '單元'}完成度：<b className="text-blue-600">{listPct}%</b></div>
-                        <div className="mb-3 relative">
-                            <select value={current.id} onChange={(e) => { setCourseId(e.target.value); window.scrollTo(0, 0); }}
-                                className="w-full p-3 pr-10 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 appearance-none cursor-pointer">
-                                {items.map(it => (
-                                    <option key={it.id} value={it.id}>{isDone(it.id) ? '✅' : '⬜'} {itemPct(it)}% ｜ {it.level ? '[' + it.level + '] ' : ''}{it.title.replace(/^單元 /, '')}</option>
-                                ))}
-                            </select>
-                            <div className="absolute inset-y-0 right-4 flex items-center pointer-events-none text-slate-400"><i className="fas fa-chevron-down"></i></div>
+                        <div ref={courseMenuRef} className="mb-3 relative">
+                            <button type="button" onClick={() => setCourseMenuOpen(o => !o)}
+                                className="w-full p-3 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer flex items-center justify-between gap-2 text-left">
+                                <span className="flex items-center gap-2 min-w-0 flex-1">
+                                    <span className="flex-shrink-0">{isDone(current.id) ? '✅' : '⬜'}</span>
+                                    {lvBadge(current.level || current.minLevel)}
+                                    <span className="min-w-0 leading-snug">{current.title.replace(/^單元 /, '')}</span>
+                                </span>
+                                <i className={`fas fa-chevron-down text-[11px] text-slate-400 flex-shrink-0 transition-transform ${courseMenuOpen ? 'rotate-180' : ''}`}></i>
+                            </button>
+                            {courseMenuOpen && (
+                                <div ref={courseListRef} className="absolute left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-96 overflow-y-auto py-1">
+                                    {items.map(it => (
+                                        <button type="button" key={it.id} ref={it.id === current.id ? courseSelRef : null}
+                                            onClick={() => { setCourseId(it.id); setCourseMenuOpen(false); window.scrollTo(0, 0); }}
+                                            className={`w-full px-3 py-2.5 text-left text-sm flex items-center gap-2 hover:bg-blue-50 transition-colors cursor-pointer ${it.id === current.id ? 'bg-blue-50/80 font-bold text-blue-700' : 'text-slate-700 font-medium'}`}>
+                                            <span className="flex-shrink-0">{isDone(it.id) ? '✅' : '⬜'}</span>
+                                            <span className="flex-shrink-0 text-[11px] text-slate-400 font-normal w-9 text-right">{itemPct(it)}%</span>
+                                            {lvBadge(it.level || it.minLevel)}
+                                            <span className="min-w-0 flex-1 leading-snug">{it.title.replace(/^單元 /, '')}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
                         </div>
                         {courseKind === 'U' && <div className="text-[10px] text-slate-400 mb-2 px-1">🏷️ [N5]～[N1] 為該單元對應的日檢級別，僅供參考，不受 N1～N5 勾選影響；混合單元以主要內容標示。</div>}
                         {courseKind === 'S' ? renderScenario(current) : renderUnit(current)}
