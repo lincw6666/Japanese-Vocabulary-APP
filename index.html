@@ -98,8 +98,35 @@
         // 🎵 歌詞學習：資料在 ./lyrics/（index.json ＋ 每首歌一個 JSON），以 fetch 讀取
         //    （GitHub Pages 與地端伺服器皆可；新增歌曲 SOP 見 lyrics/README.md）
         // =====================================================================
-        // 歌詞受著作權保護：此功能僅限地端（localhost / 127.0.0.1），GitHub Pages 上不顯示分頁也不載入資料
+        // 歌詞受著作權保護：程式碼與 GitHub Pages 不含任何歌詞。
+        //  - 地端（localhost / 127.0.0.1）：直接 fetch ./lyrics/
+        //  - 非地端（GitHub Pages / 手機主畫面 PWA）：由使用者自行匯入 pack_lyrics.py 產生的歌詞包，存在本機 IndexedDB；未匯入則顯示「尚未匯入」
         const LYRICS_LOCAL_ONLY = ['localhost', '127.0.0.1'].includes(location.hostname);
+        const LyricsStore = {
+            _db() {
+                return new Promise((res, rej) => {
+                    const r = indexedDB.open('lyricsPackDB', 1);
+                    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+                    r.onsuccess = () => res(r.result);
+                    r.onerror = () => rej(r.error);
+                });
+            },
+            async get() {
+                try {
+                    const db = await this._db();
+                    return await new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get('pack'); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); });
+                } catch (e) { return null; }
+            },
+            async save(pack) {
+                const db = await this._db();
+                await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(pack, 'pack'); t.oncomplete = res; t.onerror = () => rej(t.error); });
+                try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+            },
+            async clear() {
+                const db = await this._db();
+                await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete('pack'); t.oncomplete = res; t.onerror = () => rej(t.error); });
+            }
+        };
         function LyricsModule(props) {
             const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio } = props;
             const [index, setIndex] = useState(null);       // null=載入中, false=失敗, {songs:[]}
@@ -116,6 +143,10 @@
             const restoredRef = React.useRef('');
             const leavingRef = React.useRef(false); // 跳轉前已手動存好位置，之後的 scrollTo(0,0) 不可覆蓋
             const cacheRef = React.useRef({});
+            const packRef = React.useRef(null);
+            const [packInfo, setPackInfo] = useState(null);   // 已匯入的歌詞包資訊（非地端）
+            const [importMsg, setImportMsg] = useState('');
+            const fileInputRef = React.useRef(null);
 
             const vocabIndex = useMemo(() => {
                 const m = {};
@@ -133,10 +164,41 @@
                 return it ? it.title.replace(/^單元 \d+：/, '').replace(/^【S\d+】/, '') : '';
             };
 
+            const applyPack = (p) => {
+                packRef.current = p; cacheRef.current = {};
+                setPackInfo(p ? { createdAt: p.createdAt, count: (p.index.songs || []).length } : null);
+                setIndex(p ? p.index : (LYRICS_LOCAL_ONLY ? false : { songs: [] }));
+            };
+            const loadFromPack = () => LyricsStore.get().then(applyPack);
             useEffect(() => {
+                if (!LYRICS_LOCAL_ONLY) { loadFromPack(); return; }
                 fetch('lyrics/index.json').then(r => { if (r.status === 404) return { songs: [] }; if (!r.ok) throw new Error(r.status); return r.json(); }) // 404＝還沒轉換過任何歌曲
                     .then(d => setIndex(d && d.songs ? d : { songs: [] })).catch(() => setIndex(false));
             }, []);
+
+            const importPack = async (file) => {
+                if (!file) return;
+                setImportMsg('匯入中…');
+                try {
+                    let buf = new Uint8Array(await file.arrayBuffer());
+                    if (buf[0] === 0x1f && buf[1] === 0x8b) buf = fflate.gunzipSync(buf);
+                    const pack = JSON.parse(fflate.strFromU8(buf));
+                    if (pack.format !== 'lyrics-pack-v1' || !pack.index || !Array.isArray(pack.index.songs) || !pack.songs) throw new Error('不是有效的歌詞包');
+                    const missing = pack.index.songs.filter(s => !pack.songs[s.file]);
+                    if (missing.length) throw new Error('歌詞包缺少 ' + missing.length + ' 首歌的資料');
+                    await LyricsStore.save(pack);
+                    const ids = new Set(Object.keys(vocabIndex));
+                    let miss = 0;
+                    Object.values(pack.songs).forEach(sg => (sg.lines || []).forEach(l => (l.words || []).forEach(w => { if (w.id && !ids.has(w.id)) miss++; })));
+                    applyPack(pack);
+                    setImportMsg('匯入完成：' + pack.index.songs.length + ' 首' + (miss ? '（有 ' + miss + ' 個單字在目前單字庫找不到，建議更新 App 後重新整理）' : ''));
+                } catch (e) { setImportMsg('匯入失敗：' + (e && e.message ? e.message : e)); }
+                if (fileInputRef.current) fileInputRef.current.value = '';
+            };
+            const clearPack = async () => {
+                if (!window.confirm('確定要清除本機的歌詞資料嗎？（之後可重新匯入）')) return;
+                await LyricsStore.clear(); setSongId(''); applyPack(null); setImportMsg('已清除歌詞資料');
+            };
 
             const songs = (index && index.songs) || [];
             const artists = useMemo(() => Array.from(new Set(songs.map(s => s.artist))).sort((a, b) => a.localeCompare(b, 'ja')), [songs]);
@@ -168,6 +230,7 @@
                 const meta = songs.find(s => s.id === songId);
                 if (!meta) { setSong(null); return; }
                 if (cacheRef.current[songId]) { setSong(cacheRef.current[songId]); return; }
+                if (packRef.current && packRef.current.songs[meta.file]) { const d = packRef.current.songs[meta.file]; cacheRef.current[songId] = d; setSong(d); return; }
                 setSong(null);
                 fetch('lyrics/' + encodeURIComponent(meta.file)).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
                     .then(d => { cacheRef.current[songId] = d; setSong(d); })
@@ -293,6 +356,26 @@
                         </div>
                     </div>
 
+                    {!LYRICS_LOCAL_ONLY && index && (
+                        <div className="bg-white p-4 rounded-2xl shadow-sm mb-3 text-center">
+                            <input ref={fileInputRef} type="file" accept=".gz,.json,application/gzip,application/json" className="hidden" onChange={(e) => importPack(e.target.files && e.target.files[0])} />
+                            {!packInfo ? (
+                                <div>
+                                    <i className="fas fa-music text-3xl text-slate-300 mb-2"></i>
+                                    <p className="font-bold text-slate-600">尚未匯入歌詞</p>
+                                    <p className="text-xs text-slate-400 mt-1">歌詞受著作權保護，不含在 App 內。請從電腦傳送 lyrics_pack.json.gz（AirDrop／iCloud）到手機後匯入。</p>
+                                    <button onClick={() => fileInputRef.current && fileInputRef.current.click()} className="mt-3 px-4 py-2 rounded-xl bg-blue-500 text-white text-sm font-bold">選擇歌詞包匯入</button>
+                                </div>
+                            ) : (
+                                <div className="text-xs text-slate-400 flex items-center justify-center gap-3 flex-wrap">
+                                    <span>已匯入 {packInfo.count} 首{packInfo.createdAt ? '（' + String(packInfo.createdAt).slice(0, 10) + '）' : ''}</span>
+                                    <button onClick={() => fileInputRef.current && fileInputRef.current.click()} className="text-blue-500 font-bold">重新匯入</button>
+                                    <button onClick={clearPack} className="text-red-400 font-bold">清除</button>
+                                </div>
+                            )}
+                            {importMsg && <p className={`text-xs mt-2 ${importMsg.startsWith('匯入失敗') ? 'text-red-500' : 'text-slate-500'}`}>{importMsg}</p>}
+                        </div>
+                    )}
                     {index === null && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入歌曲清單…</div>}
                     {index === false && (
                         <div className="bg-white p-6 rounded-2xl shadow-sm text-center text-slate-500">
@@ -301,7 +384,7 @@
                             <p className="text-sm mt-1">請用 serve_local.py（或任何地端伺服器）開啟，並依 lyrics/README.md 轉換歌詞（直接雙擊 index.html 的 file:// 無法讀取）。</p>
                         </div>
                     )}
-                    {index && songs.length === 0 && <div className="text-center text-slate-400 text-sm mt-10">還沒有歌曲：把歌詞 txt 放進 lyrics/inbox/ 後，依 lyrics/README.md 轉換。</div>}
+                    {LYRICS_LOCAL_ONLY && index && songs.length === 0 && <div className="text-center text-slate-400 text-sm mt-10">還沒有歌曲：把歌詞 txt 放進 lyrics/inbox/ 後，依 lyrics/README.md 轉換。</div>}
                     {index && songs.length > 0 && !songId && <div className="text-center text-slate-400 text-sm mt-10">請先選擇作者與歌曲。</div>}
                     {songErr && <div className="text-center text-red-500 text-sm mt-6">{songErr}</div>}
                     {songId && !song && !songErr && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入歌詞…</div>}
@@ -966,7 +1049,7 @@
                 } catch(e) {}
                 return availableLevels.length > 0 ? [availableLevels[availableLevels.length-1]] : [];
             });
-            const [currentTab, setCurrentTab] = useState(() => { const t = localStorage.getItem('currentTab') || 'study'; return (t === 'lyrics' && !LYRICS_LOCAL_ONLY) ? 'study' : t; });
+            const [currentTab, setCurrentTab] = useState(() => { const t = localStorage.getItem('currentTab') || 'study'; return t; });
 
             useEffect(() => localStorage.setItem('vocabLevels', JSON.stringify(selectedLevels)), [selectedLevels]);
             useEffect(() => localStorage.setItem('currentTab', currentTab), [currentTab]);
@@ -2232,7 +2315,7 @@
                                 <button onClick={() => setCurrentTab('exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('exam') ? 'active bg-white' : 'text-slate-500'}`}>考試模式</button>
                                 <button onClick={() => setCurrentTab('grammar_course')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'grammar_course' ? 'active bg-white' : 'text-slate-500'}`}>🏯 文法課程</button>
                                 <button onClick={() => setCurrentTab(currentTab === 'grammar_exam' ? 'grammar_exam' : 'grammar_exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('grammar_exam') ? 'active bg-white' : 'text-slate-500'}`}>✍️ 文法測驗</button>
-                                {LYRICS_LOCAL_ONLY && <button onClick={() => setCurrentTab('lyrics')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'lyrics' ? 'active bg-white' : 'text-slate-500'}`}>🎵 歌詞學習</button>}
+                                {<button onClick={() => setCurrentTab('lyrics')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'lyrics' ? 'active bg-white' : 'text-slate-500'}`}>🎵 歌詞學習</button>}
                             </div>
                         </div>
 
@@ -3098,7 +3181,7 @@
                                 );
                             })()}
 
-                            {LYRICS_LOCAL_ONLY && currentTab === 'lyrics' && (
+                            {currentTab === 'lyrics' && (
                                 <LyricsModule
                                     selectedLevels={selectedLevels}
                                     speakWord={speak}
