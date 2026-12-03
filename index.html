@@ -11,14 +11,14 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- 自動讀取同資料夾下的單字庫 -->
-    <script src="vocab_N1.js" onerror="console.log('尚未建立 N1')"></script>
-    <script src="vocab_N2.js" onerror="console.log('尚未建立 N2')"></script>
-    <script src="vocab_N3.js" onerror="console.log('尚未建立 N3')"></script>
-    <script src="vocab_N4.js" onerror="console.log('尚未建立 N4')"></script>
-    <script src="vocab_N5.js" onerror="console.log('尚未建立 N5')"></script>
+    <script src="vocab_N1.js?v=20261203" onerror="console.log('尚未建立 N1')"></script>
+    <script src="vocab_N2.js?v=20261203" onerror="console.log('尚未建立 N2')"></script>
+    <script src="vocab_N3.js?v=20261203" onerror="console.log('尚未建立 N3')"></script>
+    <script src="vocab_N4.js?v=20261203" onerror="console.log('尚未建立 N4')"></script>
+    <script src="vocab_N5.js?v=20261203" onerror="console.log('尚未建立 N5')"></script>
 
     <!-- 文法資料庫（情境 S01~S08、心態寶典 U01~U39、挖空題庫）與詞類活用變化引擎 -->
-    <script src="grammar_DB.js" onerror="console.log('尚未建立 grammar_DB.js')"></script>
+    <script src="grammar_DB.js?v=20261203" onerror="console.log('尚未建立 grammar_DB.js')"></script>
     <script src="conjugation_engine.js" onerror="console.log('尚未建立 conjugation_engine.js')"></script>
 
     <!-- 離線語音包與解壓縮模組 (解決 GitHub Pages 檔案數超時問題，出門 0 流量發音) -->
@@ -664,19 +664,23 @@
                     </div>
                 );
             };
+            // 🏷️ JLPT 級別標示：只用來告訴你「現在讀的文法屬於哪一級」，不受側邊欄 N1~N5 勾選影響
+            const LV_STYLE = { N5: 'bg-emerald-100 text-emerald-700 border-emerald-200', N4: 'bg-sky-100 text-sky-700 border-sky-200', N3: 'bg-amber-100 text-amber-700 border-amber-200', N2: 'bg-orange-100 text-orange-700 border-orange-200', N1: 'bg-red-100 text-red-700 border-red-200' };
+            const lvBadge = (lv) => lv ? <span className={`inline-block text-[11px] font-bold px-2 py-0.5 rounded-full border align-middle leading-tight ${LV_STYLE[lv] || 'bg-slate-100 text-slate-600 border-slate-200'}`}>{lv}</span> : null;
             const renderUnit = (u) => {
                 const ids = [];
                 u.sections.forEach(sec => (sec.examples || []).forEach(e => (e.vocabIds || []).forEach(i => ids.push(i))));
                 return (
                     <div>
                         <Card>
-                            <h2 className="text-lg font-bold text-slate-800 mb-2">{u.title}</h2>
+                            <h2 className="text-lg font-bold text-slate-800 mb-2">{lvBadge(u.level)} {u.title}</h2>
+                            {u.levelNote && <div className="text-[11px] text-slate-400 mb-2">🏷️ 級別說明：{u.levelNote}</div>}
                             <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-sm text-slate-700">🧠 {u.coreMindset}</div>
                             {u.scenarioRefs && <div className="text-[11px] text-slate-400 mt-2">相關實戰情境：{u.scenarioRefs.join('、')}</div>}
                         </Card>
                         {u.sections.map((sec, si) => (
                             <Card key={si}>
-                                <div className="font-bold text-slate-800 mb-1">{sec.subtitle}</div>
+                                <div className="font-bold text-slate-800 mb-1">{sec.subtitle} {sec.level && sec.level !== u.level ? lvBadge(sec.level) : null}</div>
                                 {sec.mindset && <div className="text-sm text-slate-600 mb-2">{sec.mindset}</div>}
                                 {sec.formula && <div className="text-sm font-mono bg-slate-800 text-green-300 rounded-lg p-2 mb-2 break-words">{sec.formula}</div>}
                                 {sec.points && <ul className="text-sm text-slate-700 list-disc ml-5 mb-2">{sec.points.map((p, i) => <li key={i}>{p}</li>)}</ul>}
@@ -717,11 +721,12 @@
                             <select value={current.id} onChange={(e) => { setCourseId(e.target.value); window.scrollTo(0, 0); }}
                                 className="w-full p-3 pr-10 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 appearance-none cursor-pointer">
                                 {items.map(it => (
-                                    <option key={it.id} value={it.id}>{isDone(it.id) ? '✅' : '⬜'} {itemPct(it)}% ｜ {it.title.replace(/^單元 /, '')}</option>
+                                    <option key={it.id} value={it.id}>{isDone(it.id) ? '✅' : '⬜'} {itemPct(it)}% ｜ {it.level ? '[' + it.level + '] ' : ''}{it.title.replace(/^單元 /, '')}</option>
                                 ))}
                             </select>
                             <div className="absolute inset-y-0 right-4 flex items-center pointer-events-none text-slate-400"><i className="fas fa-chevron-down"></i></div>
                         </div>
+                        {courseKind === 'U' && <div className="text-[10px] text-slate-400 mb-2 px-1">🏷️ [N5]～[N1] 為該單元對應的日檢級別，僅供參考，不受 N1～N5 勾選影響；混合單元以主要內容標示。</div>}
                         {courseKind === 'S' ? renderScenario(current) : renderUnit(current)}
                         <div className="sticky bottom-3 flex gap-2 mt-2">
                             <button onClick={() => goItem(-1)} className="w-12 rounded-xl bg-white border border-slate-200 shadow text-slate-500 active:scale-95"><i className="fas fa-chevron-left"></i></button>
