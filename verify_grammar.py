@@ -15,6 +15,10 @@ import fugashi
 
 tagger = fugashi.Tagger()
 
+# 課程規模（新增單元／題目後請同步更新）
+EXPECTED_UNITS = 41
+EXPECTED_CLOZES = 232
+
 def run_verification():
     errors = []
     stats = {}
@@ -65,8 +69,11 @@ def run_verification():
     # 3. Verify Units & Examples with Strict Morphological Checking
     units = db.get('vaultUnits', [])
     stats['unit_count'] = len(units)
-    if len(units) != 39:
-        errors.append(f"Expected 39 units, got {len(units)}")
+    if len(units) != EXPECTED_UNITS:
+        errors.append(f"Expected {EXPECTED_UNITS} units, got {len(units)}")
+    for u in units:
+        if u.get('level') not in ('N5', 'N4', 'N3', 'N2', 'N1'):
+            errors.append(f"Unit {u.get('id')} has missing/invalid JLPT level: {u.get('level')!r}")
 
     total_examples = 0
     total_unit_vocab_ids = 0
@@ -186,8 +193,8 @@ def run_verification():
     # 4. Verify Cloze Questions and Linguistic Tiers
     clozes = db.get('clozeQuestions', [])
     stats['total_clozes'] = len(clozes)
-    if len(clozes) != 185:
-        errors.append(f"Expected 185 cloze questions, got {len(clozes)}")
+    if len(clozes) != EXPECTED_CLOZES:
+        errors.append(f"Expected {EXPECTED_CLOZES} cloze questions, got {len(clozes)}")
 
     cloze_target_mismatches = 0
     cloze_trap_errors = 0
@@ -268,6 +275,8 @@ def run_verification():
         is_polite = any(polite in full for polite in ['です', 'ます', 'でした', 'ました', 'ません', 'ください', 'ましょう', 'ませんか', 'ございます', 'いただき', 'くださいました'])
         # Genuine Tier 3 colloquial markers: contractions (〜ちゃう, 〜じゃん, 思ってて, って！), slang (ヤバい, マジで), vocatives (ねえ、)
         is_colloquial_tier3 = any(m in full for m in ['ヤバい', 'マジで', 'ちゃった', 'ちゃう', 'じゃん', '思ってて', 'って！', 'ねえ、'])
+        if q.get('colloquial') is True:  # 題目自行標記為親友間口語（縮約、撒嬌、男性語氣等）
+            is_colloquial_tier3 = True
 
         if tier == 'Tier 1 丁寧體':
             if not is_polite:
@@ -396,14 +405,14 @@ def run_verification():
         errors.append("JavaScriptCore binary not found for engine verification")
 
     print("\n---------------- AUDIT SUMMARY ----------------")
-    print(f"Total Units: {stats.get('unit_count')} (Expected 39)")
+    print(f"Total Units: {stats.get('unit_count')} (Expected {EXPECTED_UNITS})")
     print(f"Total Unit Examples: {stats.get('total_examples')} (All with verified vocabIds)")
     print(f"Total Linked Vocab IDs: {stats.get('total_unit_vocab_ids')}")
     print(f"Vocab ID Mismatches: {stats.get('vocab_id_mismatches')} (Must be 0)")
     print(f"Empty Examples: {stats.get('empty_examples')} (Must be 0)")
     print(f"Sub-token False Matches: {stats.get('subtoken_false_positives')} (Must be 0)")
     print(f"Duplicate Surface Bindings: {stats.get('duplicate_surface_bindings')} (Must be 0)")
-    print(f"Total Cloze Questions: {stats.get('total_clozes')} (Expected 185)")
+    print(f"Total Cloze Questions: {stats.get('total_clozes')} (Expected {EXPECTED_CLOZES})")
     print(f"Cloze Level Breakdown: {stats.get('cloze_level_counts')}")
     print(f"Cloze Tier Breakdown: {stats.get('cloze_tier_counts')}")
     print(f"Cloze Tier Linguistic Mismatches: {stats.get('cloze_tier_errors')} (Must be 0)")
