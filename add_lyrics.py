@@ -50,6 +50,17 @@ def load_grammar():
     g = json.loads(t[s:t.index("\n};", s) + 2])
     return [(x["id"], x["title"]) for x in g["scenarios"]] + [(x["id"], x["title"]) for x in g["vaultUnits"]]
 
+_ADV_UNITS = None
+def adv_units():
+    """「進階文法」單元：U28~U39，以及之後新增、級別為 N3 以上的單元（用於歌曲難易度計算）。"""
+    global _ADV_UNITS
+    if _ADV_UNITS is None:
+        t = open(os.path.join(BASE, "grammar_DB.js"), encoding="utf-8").read()
+        s0 = t.index("window.GRAMMAR_DB = ") + len("window.GRAMMAR_DB = ")
+        g = json.loads(t[s0:t.index("\n};", s0) + 2])
+        _ADV_UNITS = {u["id"] for u in g["vaultUnits"] if u.get("level") in ("N3", "N2", "N1") or 28 <= int(u["id"][1:]) <= 39}
+    return _ADV_UNITS
+
 def load_vocab():
     by_kk, by_k, by_kana, by_id = {}, {}, {}, {}
     for lvl in ["N5", "N4", "N3", "N2", "N1"]:
@@ -83,7 +94,7 @@ def compute_difficulty(lines):
       1. 不重複單字平均 JLPT 權重 (N5=1..N1=5)  0~40 分
       2. 高階詞彙 (N1+N2) 佔比                   0~25 分
       3. 原句漢字密度                            0~15 分
-      4. 進階文法 (U28~U39) 佔比                 0~10 分
+      4. 進階文法 (U28~U39 與 N3 以上單元) 佔比    0~10 分
       5. 不重複單字總量                          0~10 分
     門檻：<40 Easy / 40~67.9 Medium / >=68 Hard
     """
@@ -97,7 +108,7 @@ def compute_difficulty(lines):
         kanji_chars += len(re.findall(r"[\u4e00-\u9fff々]", ja))
         for g in ln.get("grammar") or []:
             tot_g += 1
-            if any(r.startswith("U") and int(r[1:]) >= 28 for r in (g.get("refs") or [])):
+            if any(r in adv_units() for r in (g.get("refs") or [])):
                 adv_g += 1
         for w in ln.get("words") or []:
             key = (w.get("kanji", ""), w.get("kana", ""))
@@ -153,7 +164,7 @@ def validate_lines(lines, tag0, refs_ok, vocab):
         for g in ln.get("grammar") or []:
             if not g.get("point") or not g.get("explain"): errs.append("%s 有文法項缺 point/explain" % tag)
             for r in g.get("refs") or []:
-                if r not in refs_ok: errs.append("%s 文法章節 %s 不存在（只能用 S01~S08、U01~U39）" % (tag, r))
+                if r not in refs_ok: errs.append("%s 文法章節 %s 不存在（只能用文法課程內的 S／U 編號，見批次檔的章節清單）" % (tag, r))
         for w in ln.get("words") or []:
             if not (w.get("kanji") and w.get("kana") and w.get("meaning")): errs.append("%s 有單字缺 kanji/kana/meaning：%s" % (tag, w)); continue
             w["kana"] = to_hira(w["kana"])                      # 單字庫的 kana 一律是平假名（外來語也是：ドア→どあ）
@@ -208,7 +219,7 @@ def cmd_scan(chunk_chars, batch_chars):
         for i, c in enumerate(chunks): items.append((fn, i + 1, len(chunks), c))
     jdump(PLAN, plan)
     tpl = open(os.path.join(LY, "ai_prompt.template.md"), encoding="utf-8").read()
-    cat = "\n".join("- %s：%s" % (i, re.sub(r"^單元 \d+：|^【S\d+】", "", t)) for i, t in load_grammar())
+    cat = "\n".join("- %s：%s" % (i, re.sub(r"^單元 \d+：|^【S\d+】", "", t)) for i, t in load_grammar())  # 新增單元會自動出現在清單
     batches, cur, size = [], [], 0
     for it in items:
         if cur and size + len(it[3]) > batch_chars: batches.append(cur); cur, size = [], 0
