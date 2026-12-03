@@ -6,7 +6,7 @@
     'use strict';
 
     const DB_NAME = 'JapaneseVocabAudioDB';
-    const DB_VERSION = 1;
+    const DB_VERSION = 2;
 
     const PACKAGES = [
         { id: 'N5', title: 'N5 基礎語音包', desc: 'N5 全部單字與例句音訊', count: 2960, size: '24.8 MB', file: 'audio_N5.zip', prefix: 'N5_' },
@@ -36,6 +36,10 @@
                 }
                 if (!db.objectStoreNames.contains('meta')) {
                     db.createObjectStore('meta', { keyPath: 'id' });
+                }
+                // 手機匯入的額外語音（pack_audio_import.py 產生的 audio_extra.zip），與 GitHub 下載的語音包分開存放
+                if (!db.objectStoreNames.contains('extra')) {
+                    db.createObjectStore('extra');
                 }
             };
             req.onsuccess = (e) => {
@@ -74,28 +78,18 @@
             if (!key) return null;
             try {
                 const db = await openDB();
-                return new Promise((resolve) => {
-                    const tx = db.transaction(['audio'], 'readonly');
-                    const store = tx.objectStore('audio');
-                    const req = store.get(key);
-                    req.onsuccess = () => {
-                        if (req.result) {
-                            resolve(req.result);
-                        } else {
-                            // 容錯檢查：grammar/ 前綴補齊或去除
-                            if (!key.startsWith('grammar/')) {
-                                const gReq = store.get('grammar/' + key);
-                                gReq.onsuccess = () => resolve(gReq.result || null);
-                                gReq.onerror = () => resolve(null);
-                            } else {
-                                const subReq = store.get(key.replace(/^grammar\//, ''));
-                                subReq.onsuccess = () => resolve(subReq.result || null);
-                                subReq.onerror = () => resolve(null);
-                            }
-                        }
-                    };
-                    req.onerror = () => resolve(null);
+                // 容錯：grammar/ 前綴補齊或去除
+                const alt = key.startsWith('grammar/') ? key.replace(/^grammar\//, '') : 'grammar/' + key;
+                const get = (store, k) => new Promise((resolve) => {
+                    try {
+                        const req = db.transaction([store], 'readonly').objectStore(store).get(k);
+                        req.onsuccess = () => resolve(req.result || null);
+                        req.onerror = () => resolve(null);
+                    } catch (e) { resolve(null); }
                 });
+                // 匯入的額外語音優先（較新），其次 GitHub 下載的語音包
+                return (await get('extra', key)) || (await get('audio', key)) ||
+                       (await get('extra', alt)) || (await get('audio', alt)) || null;
             } catch (e) {
                 return null;
             }
@@ -257,6 +251,102 @@
 
                 tx.oncomplete = () => resolve();
                 tx.onerror = (e) => reject(e.target.error || new Error('刪除失敗'));
+            });
+        },
+
+        /**
+         * 匯入額外語音包（audio_extra.zip，可一次多個）。邊讀邊解壓、分批寫入，避免大檔吃光 iPhone 記憶體。
+         * 同檔名直接覆蓋，因此重複匯入或只匯入最新一包都沒問題。
+         * @param {File[]} files
+         * @param {function} onProgress - ({ stage, file, done, total })
+         * @returns {Promise<{count:number}>}
+         */
+        importExtraPacks: async function(files, onProgress) {
+            if (typeof window.fflate === 'undefined' || !window.fflate.Unzip) {
+                throw new Error('找不到解壓縮模組 fflate');
+            }
+            const db = await openDB();
+            const notify = (o) => { if (typeof onProgress === 'function') onProgress(o); };
+            let pending = [];
+            let count = 0;
+            const flush = () => {
+                if (!pending.length) return Promise.resolve();
+                const batch = pending; pending = [];
+                return new Promise((resolve, reject) => {
+                    const tx = db.transaction(['extra'], 'readwrite');
+                    const st = tx.objectStore('extra');
+                    batch.forEach(([k, v]) => st.put(v, k));
+                    tx.oncomplete = resolve;
+                    tx.onerror = (e) => reject(e.target.error || new Error('寫入 IndexedDB 失敗'));
+                    tx.onabort = (e) => reject(e.target.error || new Error('IndexedDB 交易中斷'));
+                });
+            };
+            let pendingBytes = 0;
+            for (let fi = 0; fi < files.length; fi++) {
+                const file = files[fi];
+                notify({ stage: 'importing', file: file.name, done: fi, total: files.length });
+                let failure = null;
+                const uz = new window.fflate.Unzip();
+                uz.register(window.fflate.UnzipPassThrough);
+                uz.register(window.fflate.UnzipInflate);
+                uz.onfile = (f) => {
+                    if (!f.name.endsWith('.mp3')) return;
+                    const chunks = []; let len = 0;
+                    f.ondata = (err, chunk, final) => {
+                        if (err) { failure = err; return; }
+                        chunks.push(chunk); len += chunk.length;
+                        if (final) {
+                            const out = new Uint8Array(len); let pos = 0;
+                            chunks.forEach(c => { out.set(c, pos); pos += c.length; });
+                            pending.push([f.name, out.buffer]);
+                            pendingBytes += len; count++;
+                        }
+                    };
+                    f.start();
+                };
+                const CH = 1 << 20; // 每次讀 1 MB
+                for (let off = 0; off < file.size; off += CH) {
+                    const end = Math.min(off + CH, file.size);
+                    const buf = new Uint8Array(await file.slice(off, end).arrayBuffer());
+                    uz.push(buf, end >= file.size);
+                    if (failure) throw failure;
+                    if (pending.length >= 200 || pendingBytes > 8 * 1048576) { await flush(); pendingBytes = 0; }
+                }
+                await flush(); pendingBytes = 0;
+            }
+            // 統計：目前額外語音總數
+            const total = await new Promise((resolve) => {
+                const r = db.transaction(['extra'], 'readonly').objectStore('extra').count();
+                r.onsuccess = () => resolve(r.result || 0); r.onerror = () => resolve(count);
+            });
+            await new Promise((resolve, reject) => {
+                const tx = db.transaction(['meta'], 'readwrite');
+                tx.objectStore('meta').put({ id: '__extra__', count: total, importedAt: Date.now(), files: files.map(f => f.name) });
+                tx.oncomplete = resolve; tx.onerror = (e) => reject(e.target.error);
+            });
+            notify({ stage: 'done', done: files.length, total: files.length });
+            return { count: count, total: total };
+        },
+
+        /** 匯入的額外語音資訊（null＝尚未匯入） */
+        getExtraInfo: async function() {
+            try {
+                const db = await openDB();
+                return await new Promise((resolve) => {
+                    const r = db.transaction(['meta'], 'readonly').objectStore('meta').get('__extra__');
+                    r.onsuccess = () => resolve(r.result || null); r.onerror = () => resolve(null);
+                });
+            } catch (e) { return null; }
+        },
+
+        /** 清除匯入的額外語音（不影響 GitHub 下載的語音包） */
+        clearExtra: async function() {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(['extra', 'meta'], 'readwrite');
+                tx.objectStore('extra').clear();
+                tx.objectStore('meta').delete('__extra__');
+                tx.oncomplete = resolve; tx.onerror = (e) => reject(e.target.error);
             });
         },
 

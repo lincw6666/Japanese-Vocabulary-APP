@@ -23,7 +23,7 @@
 
     <!-- 離線語音包與解壓縮模組 (解決 GitHub Pages 檔案數超時問題，出門 0 流量發音) -->
     <script src="fflate.min.js"></script>
-    <script src="audio_manager.js"></script>
+    <script src="audio_manager.js?v=2"></script>
 
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&display=swap');
@@ -1008,6 +1008,34 @@
                 } catch (err) {
                     alert('清除失敗: ' + (err.message || err));
                 }
+            };
+
+            // 📲 匯入額外語音包（audio_extra.zip，由地端 pack_audio_import.py 產生；累計包，只需匯入最新一包）
+            const [extraInfo, setExtraInfo] = useState(null);
+            const [extraMsg, setExtraMsg] = useState('');
+            const [extraBusy, setExtraBusy] = useState(false);
+            const extraInputRef = React.useRef(null);
+            const refreshExtraInfo = async () => { try { if (window.AudioManager) setExtraInfo(await window.AudioManager.getExtraInfo()); } catch (e) {} };
+            useEffect(() => { refreshExtraInfo(); }, []);
+            const handleImportExtra = async (fileList) => {
+                const files = Array.from(fileList || []);
+                if (!files.length || !window.AudioManager) return;
+                setExtraBusy(true); setExtraMsg('匯入中…');
+                try {
+                    const r = await window.AudioManager.importExtraPacks(files, (p) => {
+                        if (p.stage === 'importing') setExtraMsg('匯入中（' + (p.done + 1) + '/' + p.total + '）：' + p.file);
+                    });
+                    try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+                    setExtraMsg('匯入完成：本次 ' + r.count + ' 個，目前共 ' + r.total + ' 個額外語音');
+                    await refreshExtraInfo();
+                } catch (err) { setExtraMsg('匯入失敗：' + (err && err.message ? err.message : err)); }
+                setExtraBusy(false);
+                if (extraInputRef.current) extraInputRef.current.value = '';
+            };
+            const handleClearExtra = async () => {
+                if (!confirm('確定要清除匯入的額外語音嗎？（GitHub 下載的語音包不受影響，之後可重新匯入）')) return;
+                try { await window.AudioManager.clearExtra(); setExtraMsg('已清除匯入的額外語音'); await refreshExtraInfo(); }
+                catch (err) { setExtraMsg('清除失敗：' + (err && err.message ? err.message : err)); }
             };
 
             const handleDownloadAllPkgs = async () => {
@@ -2234,6 +2262,21 @@
                                                         </div>
                                                     );
                                                 })}
+                                            </div>
+                                            <div className="mt-3 bg-slate-50 p-3.5 rounded-xl border border-slate-100">
+                                                <div className="text-xs font-bold text-slate-600 mb-1"><i className="fas fa-file-import text-blue-500 mr-1.5"></i>匯入額外語音包</div>
+                                                <div className="text-[11px] text-slate-500 leading-relaxed mb-2">GitHub 語音包已不再更新。新增單字的語音請在電腦執行 <b>pack_audio_import.py</b>，把產生的 <b>audio_extra.zip</b> 傳到手機（AirDrop／iCloud）後匯入；只需匯入最新一包，重複匯入無妨。</div>
+                                                <input ref={extraInputRef} type="file" multiple accept=".zip,application/zip" className="hidden" onChange={(e) => handleImportExtra(e.target.files)} />
+                                                <div className="flex items-center justify-between gap-2 text-xs">
+                                                    <span className="text-[11px] text-slate-400 min-w-0">
+                                                        {extraInfo ? ('已匯入 ' + extraInfo.count + ' 個（' + new Date(extraInfo.importedAt).toISOString().slice(0, 10) + '）') : '尚未匯入'}
+                                                    </span>
+                                                    <span className="flex gap-2 flex-shrink-0">
+                                                        <button type="button" disabled={extraBusy} onClick={() => extraInputRef.current && extraInputRef.current.click()} className="px-3 py-1 text-[11px] font-bold text-white bg-blue-600 disabled:bg-slate-300 active:scale-95 rounded shadow-sm cursor-pointer">{extraInfo ? '重新匯入' : '選擇檔案匯入'}</button>
+                                                        {extraInfo && <button type="button" disabled={extraBusy} onClick={handleClearExtra} className="px-2.5 py-1 text-[11px] font-bold text-red-500 border border-red-200 rounded active:scale-95 cursor-pointer">清除</button>}
+                                                    </span>
+                                                </div>
+                                                {extraMsg && <div className={`text-[11px] mt-2 break-all ${extraMsg.startsWith('匯入失敗') || extraMsg.startsWith('清除失敗') ? 'text-red-500' : 'text-slate-500'}`}>{extraMsg}</div>}
                                             </div>
                                         </div>
                                         )}

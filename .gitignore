@@ -21,3 +21,4 @@ lyrics/state.json
 
 # 歌詞包（手機匯入用，含歌詞，絕不可進 git）
 lyrics_pack.*
+audio_extra*.zip
