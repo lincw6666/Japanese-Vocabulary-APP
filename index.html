@@ -496,7 +496,7 @@
             };
 
             // ---------- 測驗設定 ----------
-            const [cfg, setCfg] = useLocalState('grammarExamConfig', { mode: 'cloze', logic: 'random', count: 20, scopes: [], forms: [] });
+            const [cfg, setCfg] = useLocalState('grammarExamConfig', { mode: 'cloze', logic: 'random', count: 20, scopes: [], forms: [], wordKinds: [] });
             const [qs, setQs] = useState([]);
             const [qIdx, setQIdx] = useState(0);
             const [picked, setPicked] = useState(null);
@@ -507,13 +507,20 @@
             const scopeMatch = (q) => cfg.scopes.length === 0 || cfg.scopes.indexOf(q.unitId) >= 0 || cfg.scopes.indexOf(q.scenarioId) >= 0;
             const clozeAvail = useMemo(() => G.clozeQuestions.filter(q => selectedLevels.indexOf(q.vocabLevel) >= 0 && scopeMatch(q)),
                 [selectedLevels, cfg.scopes]);
-            const conjAvailCount = useMemo(() => {
-                let n = 0;
+            // 活用變化特訓的詞性篩選：verb＝動詞、adj＝い／な形容詞、noun＝名詞（wordKinds 為空＝全部）
+            const kindOfWord = (w) => { const c = E.classify(w); const t = c && c.type; return (t === 'v1' || t === 'v2' || t === 'v3') ? 'verb' : (t === 'i' || t === 'na') ? 'adj' : t === 'noun' ? 'noun' : null; };
+            const wordKinds = cfg.wordKinds || [];
+            const kindPass = (k) => !!k && (wordKinds.length === 0 || wordKinds.indexOf(k) >= 0);
+            // 各詞性在目前「級別＋變化類型」下可出的題數（不受詞性勾選影響，用來顯示在按鈕上）
+            const conjKindCounts = useMemo(() => {
+                const n = { verb: 0, adj: 0, noun: 0 };
                 E.withSupplement(currentVocabList, selectedLevels).forEach(w => {
-                    E.eligibleForms(w).forEach(f => { if (cfg.forms.length === 0 || cfg.forms.indexOf(f) >= 0) n++; });
+                    const k = kindOfWord(w); if (!k) return;
+                    E.eligibleForms(w).forEach(f => { if (cfg.forms.length === 0 || cfg.forms.indexOf(f) >= 0) n[k]++; });
                 });
                 return n;
             }, [currentVocabList, selectedLevels, cfg.forms]);
+            const conjAvailCount = (wordKinds.length === 0 ? ['verb', 'adj', 'noun'] : wordKinds).reduce((a, k) => a + (conjKindCounts[k] || 0), 0);
 
             const rateOf = (id) => { const s = stats[id]; return s ? (s.wrong || 0) / ((s.correct || 0) + (s.wrong || 0) + 1) : 0; };
             const hasWrong = (id) => { const s = stats[id]; return !!(s && s.history && s.history.some(r => !r)); };
@@ -538,12 +545,21 @@
                 if (cfg.mode !== 'conj') clozeC = clozeAvail.map(q => ({ kind: 'cloze', id: q.id, q }));
                 if (cfg.mode !== 'cloze') {
                     E.withSupplement(currentVocabList, selectedLevels).forEach(w => {
+                        const wk = kindOfWord(w);
+                        if (!kindPass(wk)) return;
                         E.eligibleForms(w).forEach(f => {
-                            if (cfg.forms.length === 0 || cfg.forms.indexOf(f) >= 0) conjC.push({ kind: 'conj', id: 'CONJ_' + w.id + '_' + f, w, f });
+                            if (cfg.forms.length === 0 || cfg.forms.indexOf(f) >= 0) conjC.push({ kind: 'conj', id: 'CONJ_' + w.id + '_' + f, w, f, wk });
                         });
                     });
                 }
                 clozeC = applyLogic(clozeC); conjC = applyLogic(conjC);
+                // 動詞／形容詞／名詞同時入選時輪流抽題，避免題量最多的詞性（名詞）佔滿整份測驗
+                if (cfg.mode !== 'cloze') {
+                    const groups = {}; conjC.forEach(c => { (groups[c.wk] = groups[c.wk] || []).push(c); });
+                    const lists = Object.keys(groups).map(k => groups[k]), mixed = [];
+                    for (let i = 0; mixed.length < conjC.length; i++) lists.forEach(l => { if (i < l.length) mixed.push(l[i]); });
+                    conjC = mixed;
+                }
                 const total = clozeC.length + conjC.length;
                 if (total === 0) {
                     const hint = { mistakes: '近 10 次內答錯的題目', favorites: '「我的最愛」題目' }[cfg.logic];
@@ -803,8 +819,11 @@
                         {cfg.mode !== 'cloze' && (
                             <div className="mb-5">
                                 <p className="text-sm font-bold text-slate-500 mb-2">活用變化類型（不選＝全部）　<span className="text-blue-600">可出 {conjAvailCount} 題</span></p>
+                                <div className="text-[11px] text-slate-400 mb-1">詞性（不選＝全部；同時勾選會輪流出題）</div>
+                                <div className="flex flex-wrap gap-1.5 mb-3">{[['verb', '動詞'], ['adj', '形容詞'], ['noun', '名詞']].map(k => chip(wordKinds.indexOf(k[0]) >= 0, k[1] + '（' + conjKindCounts[k[0]] + '）', () => setCfg(Object.assign({}, cfg, { wordKinds: wordKinds.indexOf(k[0]) >= 0 ? wordKinds.filter(x => x !== k[0]) : wordKinds.concat([k[0]]) })), k[0]))}</div>
+                                <div className="text-[11px] text-slate-400 mb-1">變化類型</div>
                                 <div className="flex flex-wrap gap-1.5 mb-2">{presets.map(p => chip(JSON.stringify(cfg.forms) === JSON.stringify(p[1]), p[0], () => setCfg(Object.assign({}, cfg, { forms: p[1].slice() })), p[0]))}</div>
-                                <div className="flex flex-wrap gap-1.5">{E.ALL_FORM_KEYS.map(f => chip(cfg.forms.indexOf(f.key) >= 0, f.label, () => toggleIn('forms', f.key), f.key))}</div>
+                                <div className="flex flex-wrap gap-1.5">{E.ALL_FORM_KEYS.filter(f => wordKinds.length === 0 || wordKinds.some(k => (k === 'verb' ? E.VERB_FORMS : k === 'adj' ? E.ADJ_FORMS : E.NOUN_FORMS).indexOf(f.key) >= 0)).map(f => chip(cfg.forms.indexOf(f.key) >= 0, f.label, () => toggleIn('forms', f.key), f.key))}</div>
                                 <div className="text-[11px] text-slate-400 mt-2">題目直接取自你勾選級別的單字（依詞性自動活用）；て形／すぎ 會同時涵蓋動詞與形容詞。</div>
                             </div>
                         )}
