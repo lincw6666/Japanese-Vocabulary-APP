@@ -48,3 +48,8 @@ For the best experience on iPad and iPhone, add the website to your **Home Scree
 * 出門在外於公車、地鐵或無網路環境時，播放語音 **0 行動流量消耗**、0 延遲秒播；若未下載離線包，則自動以瀏覽器內建 Web Speech TTS 平滑替代。
 * 本機若重新生成或更新個別 MP3，只需執行 `python3 pack_audio_zips.py` 即可自動刷新 Zip 壓縮包。
 
+## 💬 對話學習與離線匯入架構 (v6.0)
+* 主 App 新增「💬 對話學習」分頁（與「🎵 歌詞學習」並列），支援「分類 → 課程」雙層選單、純日文對話＋漢字上方 `<ruby>` 振假名（可一鍵切換平假名／片假名）、單句日語語音播放（預設免安裝 Edge TTS，可選本機 VOICEVOX）、歌詞風格多張文法解析卡片與單元跳轉，以及不受級別篩選限制的關聯單字清單。
+* 教材與編譯管線位於 `conversation_audio_pipeline/jp_audio_pipeline/`（輸入 `input/`、輸出 `output/` 與本機 `voicevox_engine/` 皆不進 git）；支援單檔或資料夾多檔自動合併重編。
+* 執行 `python3 pack_conversations.py` 可將已編譯課程與單句 MP3 打包為 `conversation_pack.zip`，供手機 / PWA 在「💬 對話學習」分頁匯入並保存至本機 `IndexedDB` 離線使用。
+

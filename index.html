@@ -11,11 +11,11 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- 自動讀取同資料夾下的單字庫 -->
-    <script src="vocab_N1.js?v=20261209" onerror="console.log('尚未建立 N1')"></script>
-    <script src="vocab_N2.js?v=20261209" onerror="console.log('尚未建立 N2')"></script>
-    <script src="vocab_N3.js?v=20261209" onerror="console.log('尚未建立 N3')"></script>
-    <script src="vocab_N4.js?v=20261209" onerror="console.log('尚未建立 N4')"></script>
-    <script src="vocab_N5.js?v=20261209" onerror="console.log('尚未建立 N5')"></script>
+    <script src="vocab_N1.js?v=20261218" onerror="console.log('尚未建立 N1')"></script>
+    <script src="vocab_N2.js?v=20261218" onerror="console.log('尚未建立 N2')"></script>
+    <script src="vocab_N3.js?v=20261218" onerror="console.log('尚未建立 N3')"></script>
+    <script src="vocab_N4.js?v=20261218" onerror="console.log('尚未建立 N4')"></script>
+    <script src="vocab_N5.js?v=20261218" onerror="console.log('尚未建立 N5')"></script>
 
     <!-- 文法資料庫（情境 S01~S08、心態寶典 U01~U39、挖空題庫）與詞類活用變化引擎 -->
     <script src="grammar_DB.js?v=20261218" onerror="console.log('尚未建立 grammar_DB.js')"></script>
@@ -34,6 +34,8 @@
         .tab-scroll::-webkit-scrollbar-track { background: #e2e8f0; }
         .tab-scroll::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 4px; }
         .tab-btn.active { border-bottom: 4px solid #3b82f6; color: #3b82f6; font-weight: bold; }
+        ruby { ruby-position: over; }
+        rt { font-size: 0.6em; font-weight: 500; color: #64748b; user-select: none; }
     </style>
 </head>
 <body class="bg-slate-100 min-h-screen text-slate-800">
@@ -127,6 +129,558 @@
                 await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete('pack'); t.oncomplete = res; t.onerror = () => rej(t.error); });
             }
         };
+
+        // =====================================================================
+        // 💬 對話學習：本機讀 ./conversation_audio_pipeline/jp_audio_pipeline/output/
+        //    非地端（GitHub Pages / iPhone 主畫面）：由使用者匯入 conversation_pack.zip 存於 IndexedDB
+        // =====================================================================
+        const CONV_OUTPUT_BASE = 'conversation_audio_pipeline/jp_audio_pipeline/output/';
+        const ConversationStore = {
+            _db() {
+                return new Promise((res, rej) => {
+                    const r = indexedDB.open('conversationPackDB', 1);
+                    r.onupgradeneeded = () => {
+                        const db = r.result;
+                        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+                        if (!db.objectStoreNames.contains('lessons')) db.createObjectStore('lessons');
+                        if (!db.objectStoreNames.contains('audio')) db.createObjectStore('audio');
+                    };
+                    r.onsuccess = () => res(r.result);
+                    r.onerror = () => rej(r.error);
+                });
+            },
+            async _get(store, key) {
+                try {
+                    const db = await this._db();
+                    return await new Promise((res, rej) => {
+                        const q = db.transaction(store, 'readonly').objectStore(store).get(key);
+                        q.onsuccess = () => res(q.result || null);
+                        q.onerror = () => rej(q.error);
+                    });
+                } catch (e) { return null; }
+            },
+            getManifest() { return this._get('meta', 'manifest'); },
+            getLesson(id) { return this._get('lessons', id); },
+            getAudioBytes(path) { return this._get('audio', path); },
+            async clear() {
+                const db = await this._db();
+                await new Promise((res, rej) => {
+                    const t = db.transaction(['meta', 'lessons', 'audio'], 'readwrite');
+                    t.objectStore('meta').clear();
+                    t.objectStore('lessons').clear();
+                    t.objectStore('audio').clear();
+                    t.oncomplete = res;
+                    t.onerror = () => rej(t.error);
+                });
+            },
+            async importZip(file, onProgress) {
+                if (typeof window.fflate === 'undefined' || !window.fflate.Unzip) {
+                    throw new Error('找不到解壓縮模組 fflate');
+                }
+                const db = await this._db();
+                const notify = (o) => { if (typeof onProgress === 'function') onProgress(o); };
+                await this.clear();
+                let manifest = null;
+                let lessonsPending = [];
+                let audioPending = [];
+                let pendingBytes = 0;
+                let audioCount = 0;
+
+                const flushAudio = () => {
+                    if (!audioPending.length) return Promise.resolve();
+                    const batch = audioPending; audioPending = [];
+                    return new Promise((res, rej) => {
+                        const t = db.transaction(['audio'], 'readwrite');
+                        const st = t.objectStore('audio');
+                        batch.forEach(([k, v]) => st.put(v, k));
+                        t.oncomplete = res;
+                        t.onerror = () => rej(t.error || new Error('寫入語音失敗'));
+                    });
+                };
+
+                let failure = null;
+                const uz = new window.fflate.Unzip();
+                uz.register(window.fflate.UnzipPassThrough);
+                uz.register(window.fflate.UnzipInflate);
+                uz.onfile = (f) => {
+                    const name = f.name;
+                    if (!name || name.endsWith('/')) return;
+                    const want = name === 'manifest.json' || /^lessons\/[^/]+\/lesson\.json$/.test(name) || name.endsWith('.mp3');
+                    if (!want) return;
+                    const chunks = []; let len = 0;
+                    f.ondata = (err, chunk, isFinal) => {
+                        if (err) { failure = err; return; }
+                        chunks.push(chunk); len += chunk.length;
+                        if (isFinal) {
+                            const out = new Uint8Array(len); let pos = 0;
+                            chunks.forEach(c => { out.set(c, pos); pos += c.length; });
+                            if (name === 'manifest.json') {
+                                try { manifest = JSON.parse(fflate.strFromU8(out)); }
+                                catch (e) { failure = new Error('manifest.json 格式錯誤'); }
+                            } else if (/^lessons\/([^/]+)\/lesson\.json$/.test(name)) {
+                                try {
+                                    const slug = name.split('/')[1];
+                                    lessonsPending.push([slug, JSON.parse(fflate.strFromU8(out))]);
+                                } catch (e) { failure = new Error(name + ' 格式錯誤'); }
+                            } else if (name.endsWith('.mp3')) {
+                                audioPending.push([name, out.buffer]);
+                                pendingBytes += len;
+                                audioCount++;
+                            }
+                        }
+                    };
+                    f.start();
+                };
+
+                const CH = 1 << 20;
+                for (let off = 0; off < file.size; off += CH) {
+                    notify({ stage: 'reading', pct: Math.min(99, Math.round((off / file.size) * 100)) });
+                    const end = Math.min(off + CH, file.size);
+                    const buf = new Uint8Array(await file.slice(off, end).arrayBuffer());
+                    uz.push(buf, end >= file.size);
+                    if (failure) throw failure;
+                    if (audioPending.length >= 60 || pendingBytes > 8 * 1048576) {
+                        await flushAudio();
+                        pendingBytes = 0;
+                    }
+                }
+                await flushAudio();
+
+                if (!manifest || manifest.format !== 'conversation-pack-v1' || !manifest.index || !Array.isArray(manifest.index.lessons)) {
+                    throw new Error('不是有效的對話包（conversation_pack.zip）');
+                }
+                await new Promise((res, rej) => {
+                    const t = db.transaction(['meta', 'lessons'], 'readwrite');
+                    const lst = t.objectStore('lessons');
+                    lessonsPending.forEach(([k, v]) => lst.put(v, k));
+                    t.objectStore('meta').put(manifest, 'manifest');
+                    t.oncomplete = res;
+                    t.onerror = () => rej(t.error || new Error('儲存課程失敗'));
+                });
+                try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+                return { count: manifest.index.lessons.length, audioCount, manifest };
+            }
+        };
+
+        const hiraToKata = (str) => String(str || '').replace(/[\u3041-\u3096]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60)).replace(/[\u309d-\u309e]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60));
+        const encodeRelPath = (p) => String(p || '').split('/').map(encodeURIComponent).join('/');
+
+        function ConversationModule(props) {
+            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio, playbackRate } = props;
+            const [index, setIndex] = useState(null); // null=載入中, false=失敗, {lessons:[]}
+            const [category, setCategory] = useLocalState('convCategory', '__all__');
+            const [lessonId, setLessonId] = useLocalState('convLessonId', '');
+            const [lesson, setLesson] = useState(null);
+            const [lessonErr, setLessonErr] = useState('');
+            const [rubyMode, setRubyMode] = useLocalState('convRubyMode', 'hira'); // 'hira' | 'kata'
+            const [actState, setActState] = useLocalState('convActive', { id: '', lineId: null });
+            const activeLine = actState.id === lessonId ? actState.lineId : null;
+            const setActiveLine = (lid) => setActState({ id: lessonId, lineId: lid });
+
+            const [packInfo, setPackInfo] = useState(null);
+            const [importMsg, setImportMsg] = useState('');
+            const [importBusy, setImportBusy] = useState(false);
+            const fileInputRef = React.useRef(null);
+            const restoredRef = React.useRef('');
+            const leavingRef = React.useRef(false);
+
+            // 單句音訊狀態
+            const lineAudioRef = React.useRef(null);
+            const [lineUrls, setLineUrls] = useState({});
+            const [playingLineId, setPlayingLineId] = useState('');
+
+            const vocabIndex = useMemo(() => {
+                const m = {};
+                Object.keys(window.VOCAB_DB || {}).forEach(l => (window.VOCAB_DB[l] || []).forEach(w => { m[w.id] = w; }));
+                return m;
+            }, []);
+            const vocabByForm = useMemo(() => {
+                const byPair = {}, byKanji = {}, byKana = {};
+                Object.values(vocabIndex).forEach(w => {
+                    const pair = w.kanji + '|' + w.kana;
+                    if (!byPair[pair]) byPair[pair] = w;
+                    if (!byKanji[w.kanji]) byKanji[w.kanji] = w;
+                    if (!byKana[w.kana]) byKana[w.kana] = w;
+                });
+                return { byPair, byKanji, byKana };
+            }, [vocabIndex]);
+
+            const G = window.GRAMMAR_DB;
+            const refTitle = (id) => {
+                const it = G && (G.vaultUnits.find(x => x.id === id) || G.scenarios.find(x => x.id === id));
+                return it ? it.title.replace(/^單元 \d+：/, '').replace(/^【S\d+】/, '') : '';
+            };
+
+            const pauseAllConvAudio = useCallback(() => {
+                if (lineAudioRef.current) { try { lineAudioRef.current.pause(); lineAudioRef.current.currentTime = 0; } catch (e) {} }
+                setPlayingLineId('');
+            }, []);
+
+            useEffect(() => () => { pauseAllConvAudio(); }, [pauseAllConvAudio]);
+
+            const applyManifest = (m) => {
+                setPackInfo(m ? { createdAt: m.createdAt, count: ((m.index && m.index.lessons) || []).length } : null);
+                setIndex(m && m.index ? m.index : (LYRICS_LOCAL_ONLY ? false : { lessons: [] }));
+            };
+
+            useEffect(() => {
+                if (!LYRICS_LOCAL_ONLY) {
+                    ConversationStore.getManifest().then(applyManifest);
+                    return;
+                }
+                fetch(CONV_OUTPUT_BASE + 'index.json')
+                    .then(r => { if (r.status === 404) return { lessons: [] }; if (!r.ok) throw new Error(r.status); return r.json(); })
+                    .then(d => setIndex(d && Array.isArray(d.lessons) ? d : { lessons: [] }))
+                    .catch(() => setIndex(false));
+            }, []);
+
+            const lessons = (index && index.lessons) || [];
+            const categories = useMemo(() => Array.from(new Set(lessons.map(l => l.category || '未分類'))).sort((a, b) => a.localeCompare(b, 'zh-Hant')), [lessons]);
+            const shownLessons = lessons.filter(l => category === '__all__' || (l.category || '未分類') === category);
+            useEffect(() => {
+                if (!index) return;
+                if (category !== '__all__' && !categories.includes(category)) {
+                    setCategory('__all__');
+                    return;
+                }
+                if (shownLessons.length > 0 && (!lessonId || !shownLessons.some(x => x.id === lessonId))) {
+                    setLessonId(shownLessons[0].id);
+                } else if (shownLessons.length === 0 && lessonId) {
+                    setLessonId('');
+                }
+            }, [index, category]);
+
+            // 載入課程 JSON 與單句音訊 URL（地端用檔案 URL；手機用 IndexedDB Blob URL）
+            useEffect(() => {
+                let cancelled = false;
+                let createdBlobs = [];
+                pauseAllConvAudio();
+                setLessonErr('');
+                setLineUrls({});
+
+                const meta = lessons.find(x => x.id === lessonId);
+                if (!meta) { setLesson(null); return; }
+
+                const load = async () => {
+                    try {
+                        let data = null;
+                        if (LYRICS_LOCAL_ONLY) {
+                            const r = await fetch(CONV_OUTPUT_BASE + encodeRelPath(meta.lesson_file));
+                            if (!r.ok) throw new Error('HTTP ' + r.status);
+                            data = await r.json();
+                        } else {
+                            data = await ConversationStore.getLesson(meta.id);
+                            if (!data) throw new Error('本機找不到課程資料，請重新匯入對話包');
+                        }
+                        if (cancelled) return;
+
+                        const lUrls = {};
+                        if (LYRICS_LOCAL_ONLY) {
+                            (data.lines || []).forEach(ln => {
+                                if (ln.line_audio) lUrls[ln.line_id] = CONV_OUTPUT_BASE + encodeRelPath(meta.id + '/' + ln.line_audio);
+                            });
+                        } else {
+                            for (const ln of (data.lines || [])) {
+                                if (!ln.line_audio) continue;
+                                const b = await ConversationStore.getAudioBytes('lessons/' + meta.id + '/' + ln.line_audio);
+                                if (b) {
+                                    const u = URL.createObjectURL(new Blob([b], { type: 'audio/mpeg' }));
+                                    createdBlobs.push(u);
+                                    lUrls[ln.line_id] = u;
+                                }
+                            }
+                        }
+                        if (cancelled) { createdBlobs.forEach(u => URL.revokeObjectURL(u)); return; }
+                        setLineUrls(lUrls);
+                        setLesson(data);
+                    } catch (err) {
+                        if (!cancelled) { setLesson(null); setLessonErr('讀取對話課程失敗：' + (err && err.message ? err.message : err)); }
+                    }
+                };
+                load();
+                return () => {
+                    cancelled = true;
+                    createdBlobs.forEach(u => URL.revokeObjectURL(u));
+                };
+            }, [lessonId, index]);
+
+            // 記錄並還原捲動位置（跳往文法課程後可返回原地）
+            useEffect(() => {
+                const save = () => { if (leavingRef.current) return; try { sessionStorage.setItem('convScroll', JSON.stringify({ id: lessonId, y: window.scrollY })); } catch (e) {} };
+                window.addEventListener('scroll', save, { passive: true });
+                return () => { save(); window.removeEventListener('scroll', save); };
+            }, [lessonId]);
+            useEffect(() => {
+                if (!lesson || restoredRef.current === lessonId) return;
+                restoredRef.current = lessonId;
+                try {
+                    const sv = JSON.parse(sessionStorage.getItem('convScroll') || 'null');
+                    if (sv && sv.id === lessonId && sv.y > 0) requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, sv.y)));
+                } catch (e) {}
+            }, [lesson, lessonId]);
+
+            const importPack = async (file) => {
+                if (!file) return;
+                setImportBusy(true);
+                setImportMsg('匯入對話包中…');
+                try {
+                    const res = await ConversationStore.importZip(file, (p) => {
+                        if (p.stage === 'reading') setImportMsg('解壓寫入中… ' + p.pct + '%');
+                    });
+                    applyManifest(res.manifest);
+                    setImportMsg('匯入完成：' + res.count + ' 課・' + res.audioCount + ' 個音檔');
+                } catch (err) {
+                    setImportMsg('匯入失敗：' + (err && err.message ? err.message : err));
+                }
+                setImportBusy(false);
+                if (fileInputRef.current) fileInputRef.current.value = '';
+            };
+
+            const clearPack = async () => {
+                if (!window.confirm('確定要清除本機的對話課程與語音資料嗎？（之後可重新匯入）')) return;
+                pauseAllConvAudio();
+                await ConversationStore.clear();
+                setLessonId('');
+                applyManifest(null);
+                setImportMsg('已清除對話資料');
+            };
+
+            const playLineAudio = (ln) => {
+                const url = lineUrls[ln.line_id];
+                const el = lineAudioRef.current;
+                if (!url || !el) return;
+                if (playingLineId === ln.line_id) {
+                    el.pause();
+                    el.currentTime = 0;
+                    setPlayingLineId('');
+                    return;
+                }
+                if (stopCurrentAudio) stopCurrentAudio();
+                el.src = url;
+                el.currentTime = 0;
+                el.playbackRate = playbackRate || 1.0;
+                setPlayingLineId(ln.line_id);
+                el.play().catch(() => setPlayingLineId(''));
+            };
+
+            const speakVocab = (v) => {
+                pauseAllConvAudio();
+                speakWord(v, false);
+            };
+
+            const goCourse = (id) => {
+                pauseAllConvAudio();
+                try { sessionStorage.setItem('convScroll', JSON.stringify({ id: lessonId, y: window.scrollY })); } catch (e) {}
+                leavingRef.current = true;
+                try {
+                    localStorage.setItem('grammarCourseKind', JSON.stringify(id.charAt(0) === 'S' ? 'S' : 'U'));
+                    localStorage.setItem('grammarCourseId', JSON.stringify(id));
+                } catch (e) {}
+                if (stopCurrentAudio) stopCurrentAudio();
+                setCurrentTab('grammar_course');
+                window.scrollTo(0, 0);
+            };
+
+            const lookupVocab = (w) => {
+                const hk = (w.kana || '').replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+                const k1 = w.word + '|' + hk;
+                if (vocabByForm.byPair[k1]) return vocabByForm.byPair[k1];
+                if (vocabByForm.byKanji[w.word]) return vocabByForm.byKanji[w.word];
+                const byK = vocabByForm.byKana[hk];
+                if (byK && (w.word === hk || byK.kanji === hk)) return byK;
+                return null;
+            };
+
+            const renderRubyText = (ln) => {
+                const segs = ln.ruby_segments && ln.ruby_segments.length ? ln.ruby_segments : null;
+                if (!segs) return ln.jp_text;
+                return segs.map((seg, idx) => seg.r ? (
+                    <ruby key={idx}>{seg.t}<rt>{rubyMode === 'kata' ? hiraToKata(seg.r) : seg.r}</rt></ruby>
+                ) : (
+                    <React.Fragment key={idx}>{seg.t}</React.Fragment>
+                ));
+            };
+
+            const renderDetail = (ln) => {
+                const drills = ln.vocab_drills || [];
+                const grammarItems = (ln.grammar && ln.grammar.length > 0)
+                    ? ln.grammar
+                    : ((ln.grammar_notes || (ln.grammar_refs && ln.grammar_refs.length > 0))
+                        ? [{ point: '重點文法', explain: ln.grammar_notes || '', refs: ln.grammar_refs || [] }]
+                        : []);
+                return (
+                    <div className="mt-3 pt-3 border-t border-slate-100 text-left" onClick={(e) => e.stopPropagation()}>
+                        <div className="text-sm text-slate-500">{ln.kana_text}</div>
+                        <div className="text-sm font-bold text-slate-700 mt-0.5">{ln.cn_text}</div>
+
+                        <div className="text-xs font-bold text-slate-600 mt-4 mb-1"><i className="fas fa-search mr-1 text-indigo-500"></i>文法解析</div>
+                        {grammarItems.length === 0 ? (
+                            <div className="text-xs text-slate-400">本句無特別需要拆解的文法。</div>
+                        ) : grammarItems.map((g, i) => (
+                            <div key={i} className="bg-slate-50 border border-slate-100 rounded-lg p-2.5 mb-2">
+                                <div className="text-sm font-bold text-slate-800">{g.point}</div>
+                                {g.explain && <div className="text-xs text-slate-600 mt-1 whitespace-pre-wrap leading-relaxed">{g.explain}</div>}
+                                {g.refs && g.refs.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 mt-2">{g.refs.map(r => (
+                                        <button key={r} onClick={() => goCourse(r)} className="text-[11px] bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-lg px-2 py-0.5 font-bold active:scale-95 cursor-pointer">
+                                            📖 {r} {refTitle(r).slice(0, 16)}
+                                        </button>
+                                    ))}</div>
+                                )}
+                            </div>
+                        ))}
+
+                        <div className="text-xs font-bold text-slate-600 mt-4 mb-1"><i className="fas fa-book mr-1 text-blue-500"></i>關聯單字（不受側邊欄級別限制，全部列出）</div>
+                        {drills.length === 0 ? <div className="text-xs text-slate-400">無。</div> : (
+                            <div className="flex flex-wrap gap-2">{drills.map((w, i) => {
+                                const v = lookupVocab(w);
+                                if (v) {
+                                    const lvl = v.id.split('_')[0];
+                                    const off = selectedLevels.indexOf(lvl) < 0;
+                                    return (
+                                        <button key={i} onClick={() => speakVocab(v)} className={`text-xs border rounded-lg px-2 py-1 text-left active:scale-95 cursor-pointer ${off ? 'bg-amber-50 border-amber-200 hover:bg-amber-100' : 'bg-slate-50 border-slate-200 hover:bg-blue-50'}`}>
+                                            <span className="font-bold text-slate-800">{v.kanji}</span> <span className="text-slate-500">（{v.kana}）</span>
+                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{lvl}{off ? '・級別未勾選' : ''}</span>
+                                        </button>
+                                    );
+                                }
+                                return (
+                                    <div key={i} className="text-xs border border-dashed border-slate-300 bg-white rounded-lg px-2 py-1">
+                                        <span className="font-bold text-slate-800">{w.word}</span> <span className="text-slate-500">（{w.kana}）</span>
+                                        <span className="text-blue-600"> {w.meaning}</span> <span className="text-[10px] text-slate-400">{w.level || ''}・單字庫未收錄</span>
+                                    </div>
+                                );
+                            })}</div>
+                        )}
+                    </div>
+                );
+            };
+
+            return (
+                <div className="flex flex-col flex-1">
+                    <audio
+                        ref={lineAudioRef}
+                        onEnded={() => setPlayingLineId('')}
+                    />
+
+                    <div className="mb-3 flex gap-2 items-stretch">
+                        <select
+                            value={category}
+                            onChange={(e) => setCategory(e.target.value)}
+                            style={{ flex: '1 1 0%', minWidth: 0 }}
+                            className="p-3 pr-6 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer"
+                            aria-label="課程分類"
+                        >
+                            <option value="__all__">不限定分類</option>
+                            {categories.map(c => (
+                                <option key={c} value={c}>{c}</option>
+                            ))}
+                        </select>
+                        <select
+                            value={lessonId}
+                            onChange={(e) => setLessonId(e.target.value)}
+                            style={{ flex: '2 1 0%', minWidth: 0 }}
+                            className="p-3 pr-8 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer"
+                            aria-label="選擇對話課程"
+                        >
+                            {shownLessons.length === 0 ? <option value="">請選擇對話課程…</option> : shownLessons.map(l => {
+                                const catPrefix = (category === '__all__' && categories.length > 1) ? `[${l.category || '未分類'}] ` : '';
+                                return <option key={l.id} value={l.id}>{catPrefix}{l.title}（{l.line_count}句）</option>;
+                            })}
+                        </select>
+                    </div>
+
+                    {!LYRICS_LOCAL_ONLY && index && (
+                        <div className="bg-white p-4 rounded-2xl shadow-sm mb-3 text-center">
+                            <input ref={fileInputRef} type="file" accept=".zip,application/zip" className="hidden" onChange={(e) => importPack(e.target.files && e.target.files[0])} />
+                            {!packInfo ? (
+                                <div>
+                                    <i className="fas fa-comments text-3xl text-slate-300 mb-2"></i>
+                                    <p className="font-bold text-slate-600">尚未匯入對話課程包</p>
+                                    <p className="text-xs text-slate-400 mt-1">請在電腦執行 <b>pack_conversations.py</b>，將產生的 <b>conversation_pack.zip</b> 傳到手機（AirDrop／iCloud）後匯入，內含對話內容與單句語音。</p>
+                                    <button disabled={importBusy} onClick={() => fileInputRef.current && fileInputRef.current.click()} className="mt-3 px-4 py-2 rounded-xl bg-blue-500 disabled:bg-slate-300 text-white text-sm font-bold cursor-pointer">選擇對話包匯入</button>
+                                </div>
+                            ) : (
+                                <div className="text-xs text-slate-400 flex items-center justify-center gap-3 flex-wrap">
+                                    <span>已匯入 {packInfo.count} 課{packInfo.createdAt ? '（' + String(packInfo.createdAt).slice(0, 10) + '）' : ''}</span>
+                                    <button disabled={importBusy} onClick={() => fileInputRef.current && fileInputRef.current.click()} className="text-blue-500 font-bold cursor-pointer">重新匯入</button>
+                                    <button disabled={importBusy} onClick={clearPack} className="text-red-400 font-bold cursor-pointer">清除</button>
+                                </div>
+                            )}
+                            {importMsg && <p className={`text-xs mt-2 ${importMsg.startsWith('匯入失敗') ? 'text-red-500' : 'text-slate-500'}`}>{importMsg}</p>}
+                        </div>
+                    )}
+
+                    {index === null && <div className="text-center text-slate-400 text-sm mt-10"><i className="fas fa-spinner fa-spin mr-1"></i>載入對話課程…</div>}
+                    {index === false && (
+                        <div className="bg-white p-6 rounded-2xl shadow-sm text-center text-slate-500">
+                            <i className="fas fa-exclamation-triangle text-3xl text-amber-400 mb-3"></i>
+                            <p className="font-bold">讀不到對話課程目錄</p>
+                            <p className="text-sm mt-1">請確認已執行管線編譯至少一課（產出 output/index.json），並以 serve_local.py 開啟地端伺服器。</p>
+                        </div>
+                    )}
+                    {LYRICS_LOCAL_ONLY && index && lessons.length === 0 && <div className="text-center text-slate-400 text-sm mt-10">還沒有已編譯的對話課程。</div>}
+                    {lessonErr && <div className="text-center text-red-500 text-sm mt-6">{lessonErr}</div>}
+
+                    {lesson && (
+                        <div className="pb-24">
+                            <div className="flex items-center justify-between gap-2 mb-3">
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        {lesson.category && <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">{lesson.category}</span>}
+                                        <span className="text-base font-bold text-slate-800 truncate">{lesson.title}</span>
+                                    </div>
+                                    <div className="text-xs text-slate-400 mt-0.5">點擊句子查看解析　·　點擊右側喇叭播放單句語音</div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setRubyMode(rubyMode === 'hira' ? 'kata' : 'hira')}
+                                    className="flex-none px-3 py-2 border border-slate-200 rounded-xl bg-white text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+                                    title="切換漢字上方注音假名（平假名／片假名）"
+                                >
+                                    小字：{rubyMode === 'hira' ? '平假名' : '片假名'}
+                                </button>
+                            </div>
+
+                            {(lesson.lines || []).map((ln, idx) => {
+                                const open = activeLine === ln.line_id;
+                                const isThisPlaying = playingLineId === ln.line_id;
+                                const hasAudio = !!lineUrls[ln.line_id];
+                                const showSec = ln.section && (idx === 0 || lesson.lines[idx - 1].section !== ln.section);
+                                return (
+                                    <React.Fragment key={ln.line_id}>
+                                        {showSec && <div className="text-[11px] font-bold text-indigo-500 mt-4 mb-1 px-1">{ln.section}</div>}
+                                        <div onClick={() => setActiveLine(open ? null : ln.line_id)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="min-w-0 flex-1">
+                                                    <div className="flex items-center gap-1.5 mb-1">
+                                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">{ln.line_id}</span>
+                                                        <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${ln.speaker === '翔太' ? 'bg-sky-50 text-sky-700 border border-sky-200' : 'bg-rose-50 text-rose-700 border border-rose-200'}`}>{ln.speaker}</span>
+                                                    </div>
+                                                    <div className="text-base font-bold text-slate-800 leading-loose">
+                                                        {renderRubyText(ln)}
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    disabled={!hasAudio}
+                                                    onClick={(e) => { e.stopPropagation(); playLineAudio(ln); }}
+                                                    className={`p-2 flex-shrink-0 rounded-lg transition-colors cursor-pointer ${isThisPlaying ? 'text-blue-600 bg-blue-50' : (hasAudio ? 'text-slate-400 hover:text-blue-500 hover:bg-slate-50' : 'text-slate-200 cursor-not-allowed')}`}
+                                                    title={hasAudio ? '播放本句語音' : '無單句音檔'}
+                                                >
+                                                    <i className={`fas ${isThisPlaying ? 'fa-stop-circle' : 'fa-volume-up'} text-base`}></i>
+                                                </button>
+                                            </div>
+                                            {open && renderDetail(ln)}
+                                        </div>
+                                    </React.Fragment>
+                                );
+                            })}
+                        </div>
+                    )}
+                </div>
+            );
+        }
         function LyricsModule(props) {
             const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio } = props;
             const [index, setIndex] = useState(null);       // null=載入中, false=失敗, {songs:[]}
@@ -2398,7 +2952,7 @@
                         )}
                         <div className="bg-white shadow-sm sticky top-0 z-10">
                             <div className="p-4 flex justify-between items-center">
-                                <h1 className="text-xl font-bold text-slate-800">日文全方位自學 <span className="text-xs text-slate-400 font-normal">v5.4 歌詞版</span></h1>
+                                <h1 className="text-xl font-bold text-slate-800">日文全方位自學 <span className="text-xs text-slate-400 font-normal">v6.0 對話版</span></h1>
                             </div>
 
                             {/* 👉 修改：加入側邊欄按鈕，並重新排列 Tab */}
@@ -2409,12 +2963,13 @@
                                 >
                                     <i className="fas fa-cog text-xl"></i>
                                 </button>
-                                <button onClick={() => setCurrentTab('study')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'study' ? 'active bg-white' : 'text-slate-500'}`}>學習模式</button>
-                                <button onClick={() => setCurrentTab('listening')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'listening' ? 'active bg-white' : 'text-slate-500'}`}>聽力模式</button>
-                                <button onClick={() => setCurrentTab('exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('exam') ? 'active bg-white' : 'text-slate-500'}`}>考試模式</button>
+                                <button onClick={() => setCurrentTab('study')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'study' ? 'active bg-white' : 'text-slate-500'}`}>📖 單字學習</button>
                                 <button onClick={() => setCurrentTab('grammar_course')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'grammar_course' ? 'active bg-white' : 'text-slate-500'}`}>🏯 文法課程</button>
+                                <button onClick={() => setCurrentTab('lyrics')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'lyrics' ? 'active bg-white' : 'text-slate-500'}`}>🎵 歌詞學習</button>
+                                <button onClick={() => setCurrentTab('conversation')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'conversation' ? 'active bg-white' : 'text-slate-500'}`}>💬 對話學習</button>
+                                <button onClick={() => setCurrentTab('exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('exam') ? 'active bg-white' : 'text-slate-500'}`}>📝 單字測驗</button>
                                 <button onClick={() => setCurrentTab(currentTab === 'grammar_exam' ? 'grammar_exam' : 'grammar_exam_setup')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab.startsWith('grammar_exam') ? 'active bg-white' : 'text-slate-500'}`}>✍️ 文法測驗</button>
-                                {<button onClick={() => setCurrentTab('lyrics')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'lyrics' ? 'active bg-white' : 'text-slate-500'}`}>🎵 歌詞學習</button>}
+                                <button onClick={() => setCurrentTab('listening')} className={`flex-none px-4 whitespace-nowrap py-3 text-sm tab-btn ${currentTab === 'listening' ? 'active bg-white' : 'text-slate-500'}`}>🎧 聽力模式</button>
                             </div>
                         </div>
 
@@ -3286,6 +3841,16 @@
                                     speakWord={speak}
                                     setCurrentTab={setCurrentTab}
                                     stopCurrentAudio={stopCurrentAudio}
+                                />
+                            )}
+
+                            {currentTab === 'conversation' && (
+                                <ConversationModule
+                                    selectedLevels={selectedLevels}
+                                    speakWord={speak}
+                                    setCurrentTab={setCurrentTab}
+                                    stopCurrentAudio={stopCurrentAudio}
+                                    playbackRate={playbackRate}
                                 />
                             )}
 
