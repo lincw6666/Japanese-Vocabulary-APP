@@ -1,0 +1,347 @@
+"""單元測試：涵蓋解析器、漢字振假名對齊、文法索引擷取、標籤防呆、聲線解析、時間軸、多課程路徑與靜音驗證。"""
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from main import resolve_compile_paths, resolve_parse_output
+from src.models import CompiledLesson, CompiledLine
+from src.parser import build_ruby_segments, parse_lesson_file, parse_lesson_files, parse_lesson_text
+from src.stage2_compile import (
+    TimelineAccumulator,
+    probe_duration_ms,
+    rebuild_output_index,
+    sanitize_inline_jp_tags,
+    split_podcast_tokens,
+)
+from src.tts_backends import (
+    DualTTSBackend,
+    format_edge_rate,
+    resolve_edge_jp_voices,
+    resolve_edge_voices,
+    resolve_voicevox_speakers,
+)
+
+SAMPLE_PATH = Path(__file__).resolve().parent.parent / "input" / "sample_lesson.txt"
+
+
+def test_parse_sample_lesson_and_empty_kana_fallback() -> None:
+    lesson = parse_lesson_file(SAMPLE_PATH, block_size=3)
+    assert lesson.lesson_id == "sample_lesson"
+    assert len(lesson.blocks) == 1
+    block = lesson.blocks[0]
+    assert block.block_id == 1
+    assert len(block.dialogue_lines) == 2
+
+    line1, line2 = block.dialogue_lines
+    assert line1.line_id == "001"
+    assert line1.speaker == "翔太"
+    assert "U13" not in line1.grammar_notes
+    assert "文法單元" not in line1.grammar_notes
+    assert line1.grammar_refs == ["U13", "U17", "U06"]
+    assert len(line1.vocab_drills) == 5
+
+    yatto = next(item for item in line1.vocab_drills if item.word == "やっと")
+    assert yatto.kana == "やっと"
+    assert yatto.meaning == "終於"
+    assert yatto.level == "N4"
+
+    assert line2.line_id == "002"
+    assert line2.speaker == "美咲"
+    assert line2.grammar_refs == ["U03", "U06", "U13"]
+    assert len(line2.vocab_drills) == 3
+
+    chunked = parse_lesson_text(SAMPLE_PATH.read_text(encoding="utf-8"), source_file="sample", block_size=1)
+    assert len(chunked.blocks) == 2
+    assert [b.block_id for b in chunked.blocks] == [1, 2]
+
+
+def test_build_ruby_segments_alignment_and_fallback() -> None:
+    lesson = parse_lesson_file(SAMPLE_PATH, block_size=3)
+    line1, line2 = lesson.blocks[0].dialogue_lines
+
+    ruby1 = {seg.t: seg.r for seg in line1.ruby_segments if seg.r}
+    assert ruby1 == {"今日": "きょう", "授業": "じゅぎょう", "終": "お", "疲": "つか"}
+    assert "".join(seg.t for seg in line1.ruby_segments) == line1.jp_text
+
+    ruby2 = {seg.t: seg.r for seg in line2.ruby_segments if seg.r}
+    assert ruby2 == {"本当": "ほんとう", "今日": "きょう", "英語": "えいご", "難": "むずか"}
+    assert "".join(seg.t for seg in line2.ruby_segments) == line2.jp_text
+
+    fallback = build_ruby_segments("漢字テスト", "ぜんぜんちがう")
+    assert len(fallback) == 1
+    assert fallback[0].t == "漢字テスト"
+    assert fallback[0].r is None
+
+
+def test_sanitize_inline_jp_tags_and_split_tokens() -> None:
+    raw = "這裡用 <jp>マジで</jp> 很口語，加上ね代表共鳴，還有テスト也很常見。"
+    sanitized = sanitize_inline_jp_tags(raw)
+    assert "<jp>マジで</jp>" in sanitized
+    assert "<jp><jp>" not in sanitized
+    assert "<jp>ね</jp>" in sanitized
+    assert "<jp>テスト</jp>" in sanitized
+
+    tokens = split_podcast_tokens("重點：<jp>終わった</jp>、<jp>疲れた</jp>！")
+    assert tokens == [
+        ("zh", "重點："),
+        ("jp", "終わった"),
+        ("jp", "疲れた"),
+    ]
+
+
+def test_resolve_voicevox_speakers_dynamic_and_missing() -> None:
+    mock_payload = [
+        {"name": "四国めたん", "styles": [{"name": "あまあま", "id": 0}, {"name": "ノーマル", "id": 2}]},
+        {"name": "玄野武宏", "styles": [{"name": "ノーマル", "id": 11}]},
+        {"name": "春日部つむぎ", "styles": [{"name": "ノーマル", "id": 8}]},
+    ]
+    resolved = resolve_voicevox_speakers(mock_payload)
+    assert resolved == {"翔太": 11, "美咲": 2, "instructor": 8}
+
+    incomplete_payload = [
+        {"name": "四国めたん", "styles": [{"name": "あまあま", "id": 0}]},
+        {"name": "玄野武宏", "styles": [{"name": "ノーマル", "id": 11}]},
+    ]
+    with pytest.raises(RuntimeError, match="VOICEVOX Engine 找不到"):
+        resolve_voicevox_speakers(incomplete_payload)
+
+
+def test_timeline_accumulator_rounding_without_drift() -> None:
+    acc = TimelineAccumulator()
+    acc.add(Path("a.flac"), 1000.4)
+    start_a = acc.mark()
+    acc.add(Path("b.flac"), 500.4)
+    end_a = acc.mark()
+    acc.add(Path("c.flac"), 500.4)
+
+    assert start_a == 1000
+    assert end_a == 1501
+    assert acc.mark() == 2001
+    assert len(acc.segments) == 3
+
+
+def test_silence_generation_and_ffprobe_duration(tmp_path: Path) -> None:
+    backend = DualTTSBackend(cache_dir=tmp_path)
+
+    async def run() -> dict[int, float]:
+        silences = await backend.ensure_standard_silences()
+        return {ms: await probe_duration_ms(silences[ms]) for ms in (50, 120, 220, 1000)}
+
+    durations = asyncio.run(run())
+    for ms, dur in durations.items():
+        assert abs(dur - float(ms)) <= 2.0
+
+
+def test_resolve_edge_voices_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("EDGE_VOICE_HOST_A", "EDGE_RATE_HOST_A", "EDGE_VOICE_HOST_B", "EDGE_RATE_HOST_B"):
+        monkeypatch.delenv(var, raising=False)
+    assert resolve_edge_voices() == {
+        "Host A": ("zh-TW-HsiaoChenNeural", "+10%"),
+        "Host B": ("zh-TW-HsiaoYuNeural", "+4%"),
+    }
+
+    monkeypatch.setenv("EDGE_VOICE_HOST_B", "zh-TW-YunJheNeural")
+    monkeypatch.setenv("EDGE_RATE_HOST_B", "-5%")
+    voices = resolve_edge_voices()
+    assert voices["Host B"] == ("zh-TW-YunJheNeural", "-5%")
+
+
+def test_multi_lesson_path_resolution() -> None:
+    slug, parse_out = resolve_parse_output(None, Path("input/cafe_01.txt"), None)
+    assert slug == "cafe_01"
+    assert parse_out == Path("output/cafe_01/raw_blocks.json")
+
+    slug_c, script_p, mp3_p, ts_p = resolve_compile_paths("cafe_01", None, None, None)
+    assert slug_c == "cafe_01"
+    assert script_p == Path("output/cafe_01/lesson_script.json")
+    assert mp3_p == Path("output/cafe_01/final_lesson.mp3")
+    assert ts_p == Path("output/cafe_01/timestamps.json")
+
+
+def test_dialogue_only_compiled_lesson_and_index(tmp_path: Path) -> None:
+    lesson_dir = tmp_path / "cafe_01"
+    lesson_dir.mkdir()
+    compiled = CompiledLesson(
+        id="cafe_01",
+        category="旅遊日語",
+        title="咖啡廳",
+        speakers=["翔太"],
+        lines=[
+            CompiledLine(
+                line_id="001",
+                speaker="翔太",
+                jp_text="こんにちは。",
+                kana_text="こんにちは。",
+                cn_text="你好。",
+                block_id=1,
+                line_audio="lines/001.mp3",
+            )
+        ],
+    )
+    (lesson_dir / "lesson.json").write_text(compiled.model_dump_json(indent=2), encoding="utf-8")
+    idx = rebuild_output_index(tmp_path)
+    assert len(idx.lessons) == 1
+    assert idx.lessons[0].id == "cafe_01"
+    assert idx.lessons[0].category == "旅遊日語"
+    assert idx.lessons[0].podcast_audio == ""
+    assert idx.lessons[0].duration_ms == 0
+
+
+def test_multi_file_merge_and_category_inference(tmp_path: Path) -> None:
+    in_root = tmp_path / "input"
+    unit_dir = in_root / "校園生活" / "01_下課閒聊"
+    unit_dir.mkdir(parents=True)
+    f1 = unit_dir / "01_對話A.txt"
+    f2 = unit_dir / "02_對話B.txt"
+    f1.write_text(
+        "# 標題：教室裡\n"
+        "001｜翔太日文：今日テストだ。假名：きょうてすとだ。中文：今天有考試。\n"
+        "- 📖 文法單元：U13 名詞與の\n",
+        encoding="utf-8",
+    )
+    f2.write_text(
+        "001｜美咲日文：本当？假名：ほんとう？中文：真的嗎？\n"
+        "002｜翔太日文：うん。假名：うん。中文：嗯。\n",
+        encoding="utf-8",
+    )
+
+    merged = parse_lesson_files([unit_dir], block_size=2, input_root=in_root)
+    assert merged.category == "校園生活"
+    assert merged.title == "01_下課閒聊"
+    assert merged.lesson_id == "校園生活__01_下課閒聊"
+    assert len(merged.blocks) == 2
+
+    all_lines = [ln for b in merged.blocks for ln in b.dialogue_lines]
+    assert [ln.line_id for ln in all_lines] == ["001", "002", "003"]
+    assert [ln.section for ln in all_lines] == ["教室裡", "02_對話B", "02_對話B"]
+    assert all_lines[0].grammar_refs == ["U13"]
+    assert {s.t: s.r for s in all_lines[0].ruby_segments if s.r} == {"今日": "きょう"}
+
+    single_cat = in_root / "校園生活" / "02_社團活動.txt"
+    single_cat.write_text(
+        "# 小節：社團招新\n"
+        "001｜美咲日文：行こう！假名：いこう！中文：走吧！\n",
+        encoding="utf-8",
+    )
+    single_parsed = parse_lesson_files([single_cat], input_root=in_root)
+    assert single_parsed.category == "校園生活"
+    assert single_parsed.title == "02_社團活動"
+    assert single_parsed.lesson_id == "校園生活__02_社團活動"
+    assert single_parsed.blocks[0].dialogue_lines[0].section == "社團招新"
+
+
+def test_structured_grammar_blocks_from_sample_and_explicit() -> None:
+    lesson = parse_lesson_file(SAMPLE_PATH, block_size=3)
+    line1, line2 = lesson.blocks[0].dialogue_lines
+
+    assert [g.refs for g in line1.grammar] == [["U13"], ["U17"], ["U06"]]
+    assert line1.grammar[0].point.startswith("今日の授業")
+    assert line1.grammar[1].explain.endswith("。")
+
+    assert [g.refs for g in line2.grammar] == [["U03"], ["U06"], ["U13"]]
+    assert line2.grammar[2].point.startswith("今日 與 の")
+
+    explicit = parse_lesson_text(
+        "001｜翔太日文：走らせる。假名：はしらせる。中文：讓跑。\n"
+        "- 🔍 文法：使役形（走る）｜五段動詞走る去掉う改あ段＋せる變成走らせる。 [U31]\n"
+        "- 🔍 文法：句尾語氣｜常體句尾直接斷言。 [U32, U06]\n"
+    )
+    g_items = explicit.blocks[0].dialogue_lines[0].grammar
+    assert len(g_items) == 2
+    assert g_items[0].point == "使役形（走る）"
+    assert g_items[0].refs == ["U31"]
+    assert g_items[1].refs == ["U32", "U06"]
+
+
+def test_parse_notebooklm_markdown_and_multiline_format() -> None:
+    nb_md = """### 🎬 第 1 輪：週五放學後的教室
+> **人物設定**：**翔太** 與 **美咲** 是高中同學。
+
+---
+
+#### 📍 段落一：放學收拾書包（001～020）
+
+> **001｜翔太**
+> **日文**：ふぅ、今日の授業もやっと終わったね！
+> **假名**：ふぅ、きょうの じゅぎょうも やっと おわったね！
+> **中文**：呼——，今天的課也終於結束了呢！
+> * 🔍 **文法簡析**：`今日の授業` 用 `の` 連接名詞；`終わった` 為動詞過去式。
+> * 📖 **文法單元**：`U13 名詞與の`、`U17 動詞過去式`
+> * 📝 **使用單字**：`今日`（きょう／今天）[N5]、`やっと`（／終於）[N4]
+
+---
+
+097｜翔太
+日文：うん！あ、階段を降りるとき、気をつけてね。荷物が重そうだから。
+假名：うん！あ、かいだんを おりるとき、きを つけてね。にもつが おもそうだから。
+中文：嗯！啊，下樓梯的時候要小心喔。因為妳的行李看起來很重。
+🔍 文法簡析：降りるとき（動詞原形＋とき 表「…的時候」）；重そう（い形容詞去い＋そう 表「看起來很…」）。
+📖 文法單元：U35 動作時點（とき）、U38 推量（そう 外觀推測）
+📝 使用單字：階段（かいだん／樓梯）[N5]、降りる（おりる／下去）[N5]
+"""
+    parsed = parse_lesson_text(nb_md)
+    assert parsed.title == "第 1 輪：週五放學後的教室"
+    lines = [ln for b in parsed.blocks for ln in b.dialogue_lines]
+    assert len(lines) == 2
+    assert lines[0].section == "段落一：放學收拾書包（001～020）"
+    assert lines[0].grammar[0].point == "今日の授業（名詞與の）"
+    assert {s.t: s.r for s in lines[1].ruby_segments if s.r} == {
+        "階段": "かいだん", "降": "お", "気": "き", "荷物": "にもつ", "重": "おも"
+    }
+    assert lines[1].grammar[0].point == "降りるとき（動作時點・とき）"
+    assert lines[1].grammar[0].explain == "動詞原形＋とき 表「…的時候」。"
+    assert lines[1].grammar[1].point == "重そう（推量・そう 外觀推測）"
+    assert lines[1].grammar[1].explain == "い形容詞去い＋そう 表「看起來很…」。"
+
+    with pytest.raises(ValueError, match="098.*缺少：中文"):
+        parse_lesson_text("098｜美咲\n日文：ありがとう。\n假名：ありがとう。\n")
+
+
+def test_parse_nested_grammar_sub_bullets() -> None:
+    nested_md = """> **100｜美咲**
+> **日文**：わあ、ありがとう！じゃあ、お願いしてもいい？これで安心して降りられるよ！
+> **假名**：わあ、ありがとう！じゃあ、おねがいしても いい？これで あんしんして おりられるよ！
+> **中文**：哇，謝謝你！那可以拜託你嗎？這樣就能安心下樓了喔！
+> * 🔍 **文法簡析**：
+>   * **點A（てもいい）**：詢問許可；常見口語用法。
+>   * **點B（可能形）**：表示能力或可能性。
+> * 📖 **文法單元**：`U01 て形（許可）`、`U08 動詞變形（可能形）`
+> * 📝 **使用單字**：`お願い`（おねがい／拜託）[N4]
+"""
+    parsed = parse_lesson_text(nested_md)
+    line = parsed.blocks[0].dialogue_lines[0]
+    assert len(line.grammar) == 2
+    assert line.grammar[0].point == "點A（てもいい）"
+    assert line.grammar[0].explain == "詢問許可；常見口語用法。"
+    assert line.grammar[0].refs == ["U01"]
+    assert line.grammar[1].point == "點B（可能形）"
+    assert line.grammar[1].explain == "表示能力或可能性。"
+    assert line.grammar[1].refs == ["U08"]
+
+
+def test_edge_jp_defaults_and_zero_voicevox_init(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for var in (
+        "EDGE_JP_VOICE_SHOTA",
+        "EDGE_JP_VOICE_MISAKI",
+        "EDGE_JP_VOICE_INSTRUCTOR",
+        "EDGE_JP_VOICE_DEFAULT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    voices = resolve_edge_jp_voices()
+    assert voices["翔太"] == ("ja-JP-KeitaNeural", "+0%")
+    assert voices["美咲"] == ("ja-JP-NanamiNeural", "+0%")
+
+    monkeypatch.setenv("EDGE_JP_VOICE_SHOTA", "ja-JP-NanamiNeural")
+    overridden = resolve_edge_jp_voices()
+    assert overridden["翔太"] == ("ja-JP-NanamiNeural", "+0%")
+
+    assert format_edge_rate(1.0) == "+0%"
+    assert format_edge_rate(0.85) == "-15%"
+    assert format_edge_rate(0.90) == "-10%"
+
+    backend = DualTTSBackend(jp_backend="edge", cache_dir=tmp_path)
+    asyncio.run(backend.initialize())
+    assert backend.jp_backend == "edge"
+    assert backend.speaker_ids == {}

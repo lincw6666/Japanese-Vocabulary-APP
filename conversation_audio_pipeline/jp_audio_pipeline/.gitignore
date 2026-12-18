@@ -1,0 +1,11 @@
+.venv/
+.cache_audio/
+input/
+output/
+.env
+__pycache__/
+.pytest_cache/
+voicevox_engine/
+*.zip
+*.7z
+*.7z.*
