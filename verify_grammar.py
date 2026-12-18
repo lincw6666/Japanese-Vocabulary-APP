@@ -17,7 +17,7 @@ tagger = fugashi.Tagger()
 
 # 課程規模（新增單元／題目後請同步更新）
 EXPECTED_UNITS = 53
-EXPECTED_CLOZES = 344
+EXPECTED_CLOZES = 352
 
 def run_verification():
     errors = []
