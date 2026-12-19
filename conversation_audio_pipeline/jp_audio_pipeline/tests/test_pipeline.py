@@ -7,7 +7,7 @@ import pytest
 
 from main import resolve_compile_paths, resolve_parse_output
 from src.models import CompiledLesson, CompiledLine
-from src.parser import build_ruby_segments, parse_lesson_file, parse_lesson_files, parse_lesson_text
+from src.parser import build_ruby_segments, lint_grammar_quality, parse_lesson_file, parse_lesson_files, parse_lesson_text
 from src.stage2_compile import (
     TimelineAccumulator,
     probe_duration_ms,
@@ -345,3 +345,18 @@ def test_edge_jp_defaults_and_zero_voicevox_init(monkeypatch: pytest.MonkeyPatch
     asyncio.run(backend.initialize())
     assert backend.jp_backend == "edge"
     assert backend.speaker_ids == {}
+
+
+def test_lint_grammar_quality_flags_thin_explanations() -> None:
+    thin = parse_lesson_text(
+        "001｜翔太日文：行った。假名：いった。中文：去了。\n"
+        "- 🔍 文法簡析：行った（動詞過去式）\n"
+        "- 📖 文法單元：U17 動詞過去式\n"
+    )
+    assert any("過於簡略" in w for w in lint_grammar_quality(thin))
+
+    rich = parse_lesson_text(
+        "001｜翔太日文：待ってた。假名：まってた。中文：我一直在等。\n"
+        "- 🔍 文法：〜てた（口語縮約：〜ていた）｜待つ→待って（て形）＋いた→待っていた，口語省略い變成「待ってた」，表示一直在等的過去持續狀態。 [U40, U17]\n"
+    )
+    assert lint_grammar_quality(rich) == []

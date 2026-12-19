@@ -580,3 +580,33 @@ def parse_lesson_file(
         category=category,
         title=title,
     )
+
+
+BREAKDOWN_HINT_RE = re.compile(r"[＋→＝①②③]|變成|變化|去る|去い|接續|接在|詞幹|語幹|て形|た形|ない形|原形|辭書形")
+MIN_EXPLAIN_CHARS = 30
+
+
+def lint_grammar_quality(lesson: RawLesson) -> list[str]:
+    """文法講解品質健檢：回傳警告清單（不阻擋流程），標出過於簡略、缺少變化拆解或未涵蓋單元的句子。
+
+    標準對照歌詞學習：每張卡 `point` 為「句型（用途）」，`explain` 需從變化／接續一步步拆到本句語意。
+    """
+    warnings: list[str] = []
+    for block in lesson.blocks:
+        for line in block.dialogue_lines:
+            tag = f"{line.line_id}（{line.speaker}）"
+            if not line.grammar:
+                warnings.append(f"{tag}：沒有任何文法卡片")
+                continue
+            covered_refs = {r for g in line.grammar for r in g.refs}
+            uncovered = [r for r in line.grammar_refs if r not in covered_refs]
+            if uncovered:
+                warnings.append(f"{tag}：文法單元 {'、'.join(uncovered)} 尚未對應到任何文法卡片，可能漏講")
+            for g in line.grammar:
+                if len(g.explain) < MIN_EXPLAIN_CHARS:
+                    warnings.append(f"{tag}：「{g.point}」講解僅 {len(g.explain)} 字，過於簡略")
+                elif not BREAKDOWN_HINT_RE.search(g.explain):
+                    warnings.append(f"{tag}：「{g.point}」講解缺少變化／接續拆解（如 A→B＋C）")
+                if "（" not in g.point and "(" not in g.point:
+                    warnings.append(f"{tag}：「{g.point}」標題缺少用途標籤（建議「句型（用途）」）")
+    return warnings

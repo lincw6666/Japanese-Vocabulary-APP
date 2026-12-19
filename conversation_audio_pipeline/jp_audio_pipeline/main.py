@@ -9,7 +9,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.models import LessonScript, RawLesson
-from src.parser import expand_input_paths, infer_lesson_metadata, parse_lesson_files
+from src.parser import expand_input_paths, infer_lesson_metadata, lint_grammar_quality, parse_lesson_files
 from src.stage2_compile import compile_dialogue_only, compile_lesson, rebuild_output_index
 from src.tts_backends import DualTTSBackend
 
@@ -118,6 +118,15 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"✅ 已解析 [{raw_lesson.category}] {raw_lesson.title}（{total_lines} 句，{len(raw_lesson.blocks)} 個 Block）→ {out_path}"
         )
+        warns = lint_grammar_quality(raw_lesson)
+        if warns:
+            print(f"⚠️ 文法講解品質警告 {len(warns)} 則（對照歌詞學習標準，請依 SKILL.md 補強後重跑 --parse）：")
+            for w in warns[:40]:
+                print(f"  - {w}")
+            if len(warns) > 40:
+                print(f"  …另有 {len(warns) - 40} 則")
+        else:
+            print("✅ 文法講解品質健檢通過")
         return 0
 
     if args.all and not args.with_podcast:
