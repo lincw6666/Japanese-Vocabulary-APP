@@ -27,6 +27,7 @@ conversation_pack*.zip
 # 對話學習管線（本機環境、教材輸入、編譯輸出、快取與 VOICEVOX 引擎，不進 git）
 conversation_audio_pipeline/jp_audio_pipeline/input/
 conversation_audio_pipeline/jp_audio_pipeline/output/
+conversation_audio_pipeline/jp_audio_pipeline/state.json
 conversation_audio_pipeline/jp_audio_pipeline/.venv/
 conversation_audio_pipeline/jp_audio_pipeline/.cache_audio/
 conversation_audio_pipeline/jp_audio_pipeline/voicevox_engine/

@@ -7,27 +7,42 @@ description: >-
   "轉換對話", "匯入對話", "部署對話", "處理對話", "conversation import", "對話學習".
 ---
 
-# 對話學習：input → 修正切分 → 語音編譯 → 打包（全自動一條龍）
+# 對話學習：input → 掃描／分類重命名 → 文法深化 → 單字補齊 → 語音編譯 → 打包（全自動一條龍）
 
 你是處理「💬 對話學習」教材與語音管線的工程代理人，工具目錄在 `conversation_audio_pipeline/jp_audio_pipeline/`，根目錄打包腳本為 `pack_conversations.py`。
 
 ## 硬性規則
-- **地端教材、音檔與匯入包絕不進 Git**：絕不 `git add` / commit / push 任何 `conversation_audio_pipeline/jp_audio_pipeline/input/`、`output/`、`.venv/`、`.cache_audio/`、`voicevox_engine/`、`*.7z*`、`*.zip` 或根目錄 `conversation_pack*.zip`（皆已在 `.gitignore`）。
+- **地端教材、音檔、狀態檔與匯入包絕不進 Git**：絕不 `git add` / commit / push 任何 `conversation_audio_pipeline/jp_audio_pipeline/input/`、`output/`、`state.json`、`.venv/`、`.cache_audio/`、`voicevox_engine/`、`*.7z*`、`*.zip` 或根目錄 `conversation_pack*.zip`（皆已在 `.gitignore`）。
+- **只處理新增或有變動的檔案（比照 `/lyrics-import`）**：已記錄在 `state.json` 且 `processed_md5` 未變動的檔案，由 `--scan` 自動略過，**不要手動重轉／重寫文法／重編譯**；只有全新檔案、內容異動檔，或使用者明確要求重轉某課（先刪除 `state.json` 內該筆紀錄）時才處理。
 - **只有公開程式碼與公開詞庫可 commit**：例如管線程式碼、`.agents/skills/`、`README.md`、`index.html`（含 `?v=` 版本號），或補齊至 `vocab_N*.js`、`audio/tts_manifest.json` 的公開單字與音檔清單（**例句必須自造，不可抄教材對話**）。Commit 必須附說明與 `Signed-off-by`，未經使用者明確要求不執行 `git push`。
 - **嚴禁默默略過殘缺教材**：偵測到 Gemini NotebookLM 輸出在最後一句被截斷、缺少假名／中文、或角色名稱異常時，必須自動修復（若明確）或立刻停止並向使用者確認。
 - **嚴禁自動下載、安裝或啟動 VOICEVOX Engine**：對話單句語音預設一律使用免安裝的 **Edge TTS 日語聲優**（`--jp-backend edge`，已是 `main.py` 預設值，0 額外本機引擎空間）。**絕對禁止未經使用者於當前對話明確要求與同意，就擅自下載、解壓或啟動 `voicevox_engine`**。
 
 ## 一條龍執行步驟
 
-### 1. 檢查 `input/` 與清理／切分原始檔案
-- 列出 `conversation_audio_pipeline/jp_audio_pipeline/input/` 下的檔案。
-- **格式與殘缺檢查**：
-  - `src/parser.py` 已相容單行格式、純文字多行格式（有無 `- ` 皆可）及 Gemini NotebookLM Markdown（`###`、`#### 📍`、`> **001｜翔太**`、`* 🔍` 等）。
-  - 若原始檔末尾有被截斷的對話（例如缺少 `假名：`／`中文：`），或人物稱謂異常，先向使用者確認是否補齊或移除殘句。
-- **切分／歸類確認（每次必問，且須帶入建議課名）**：
-  - 每次匯入對話教材前，**一定要詢問使用者「如何切分段落」**，且提問時**必須直接帶入你建議的課堂名稱**讓使用者確認（不要只丟空白問題）：
-    - 例如：提供「合併成 1 堂課（建議課名：`校園生活 —— <建議課程標題>`）」與「依段落拆成 N 堂課（分別列出各段建議課名，如 `<分類>/<課名>/<小節>.txt`）」兩種方案與建議命名，待使用者確認切分方式與課名後再執行解析與編譯。
-- **文法講解深化重寫（必做，品質對標歌詞學習）**：
+### 1. 掃描 `input/`、確認分類／檔名／切分，並深化文法講解
+使用者之後會直接把新對話檔（`.txt` / `.md`）丟在 `conversation_audio_pipeline/jp_audio_pipeline/input/` 根目錄，不會自己建子資料夾或改檔名。
+
+1. **掃描新檔與狀態（必做）**：
+   ```bash
+   cd conversation_audio_pipeline/jp_audio_pipeline
+   .venv/bin/python main.py --scan
+   ```
+   - 檢視輸出中的既有分類資料夾、🆕 待處理新檔、♻️ 重複檔（`raw_md5` 已存在）、📥 未追蹤子目錄檔、🔄 內容異動檔與 ⏭️ 已略過檔。
+   - 若沒有新檔、未追蹤檔或異動檔，直接回報「全部已是最新，無需處理」並結束。
+   - 若出現 ♻️ 重複檔，提醒使用者「內容與已匯入的 `<路徑>` 相同」並略過，不要重複轉換。
+2. **格式與殘缺檢查**：
+   - `src/parser.py` 已相容單行格式、純文字多行格式（有無 `- ` 皆可）及 Gemini NotebookLM Markdown（`###`、`#### 📍`、`> **001｜翔太**`、`* 🔍` 等）。
+   - 若原始檔末尾有被截斷的對話（例如缺少 `假名：`／`中文：`），或人物稱謂異常，先向使用者確認是否補齊或移除殘句。
+3. **一次確認「分類資料夾＋重新命名檔名＋切分段落＋課堂名稱」（每次必問）**：
+   - 先讀取新檔內容並記下原檔的 `original_name` 與 `raw_md5`（由 `--scan` 印出）。
+   - 一次提出完整建議讓使用者確認（不要只丟空白問題，也不要分多次問）：
+     - **分類子資料夾**：優先沿用 `input/` 既有分類；若不適用則建議建立新分類（如 `校園生活/`、`旅遊交通/`、`日常購物/`、`職場對話/`）。
+     - **重新命名檔名**：依分類與內容命名並順編序號（如 `01_咖啡廳點餐.txt`；若 `.md` 則統一轉存為 `.txt`）。
+     - **段落切分與課堂名稱**：例如「合併成 1 堂課（建議課名：`校園生活 —— <標題>`）」vs「依段落拆成 N 堂課（分別列出各段建議檔名與課名，如 `<分類>/<課名>/<小節>.txt`）」。
+4. **歸檔與重新命名（確認後執行）**：
+   - 依確認結果建立必要子資料夾，把新檔搬移／重新命名至 `input/<分類>/<新檔名>.txt`（或多檔合併目錄 `input/<分類>/<單元>/<小節>.txt`）。
+5. **文法講解深化重寫（必做，品質對標歌詞學習）**：
   - NotebookLM 產出的 `🔍 文法簡析` 通常只有一句帶過（例如「過去式」「口語縮約」），**不可直接沿用**。每句都要由你重寫成與歌詞學習同等級的多張卡片，寫回 `input/` 原檔（私人檔，不進 git），格式：
     `- 🔍 文法：句型（用途）｜詳細講解 [Uxx, Uyy]`（一句可有多行，一行一張卡）。
   - **標題 `point`**：`句型（用途）`，如 `〜ずにいる（沒有做～的狀態）`、`〜てしまう（遺憾／完成）`；不要把講解塞進標題、不要只寫單字本身。
@@ -73,18 +88,31 @@ description: >-
 2. **選用模式（VOICEVOX Engine，僅在使用者主動明確要求時）**：
    - 若使用者於當前對話明確指定使用 VOICEVOX 並同意在本機啟動／安裝，才可改加 `--jp-backend voicevox`（需先確認本機 `http://127.0.0.1:50021` 可連線；結束後務必關閉服務，並依使用者指示清理暫存檔）。
 
-### 5. 打包手機離線匯入包（`pack_conversations.py`）
-在倉庫根目錄執行：
-```bash
-cd /Users/chengwei/Documents/Japanese-Vocabulary-APP
-python3 pack_conversations.py
-```
-確認 `conversation_pack.zip` 內包含最新 `manifest.json`、`lessons/<slug>/lesson.json` 與 `lines/*.mp3`（無 Podcast 音檔）。
+### 5. 打包手機離線匯入包（`pack_conversations.py`）與寫入 `state.json`
+1. 在倉庫根目錄執行打包：
+   ```bash
+   cd /Users/chengwei/Documents/Japanese-Vocabulary-APP
+   python3 pack_conversations.py
+   ```
+   確認 `conversation_pack.zip` 內包含最新 `manifest.json`、`lessons/<slug>/lesson.json` 與 `lines/*.mp3`（無 Podcast 音檔）。
+2. **更新 `state.json` 狀態紀錄（必做）**：
+   回到 `conversation_audio_pipeline/jp_audio_pipeline/`，為本次每個已完成編譯的課程檔案執行 `--record-state`（務必帶入搬移前原始檔的 `--original-name` 與 `--raw-md5`，下次 `--scan` 才會自動略過並攔截重複丟檔）：
+   ```bash
+   .venv/bin/python main.py --record-state \
+     --input input/<分類>/<新檔名>.txt \
+     --lesson <slug> \
+     --category "<分類>" \
+     --title "<課名>" \
+     --original-name "<原始檔名>" \
+     --raw-md5 "<原始 raw_md5>"
+   ```
+   （若是多檔合併成同一課，每個小節 `.txt` 可分別執行一次 `--record-state` 並指向同一個 `--lesson`。）
+   最後跑一次 `.venv/bin/python main.py --status` 確認狀態齊全。
 
 ### 6. 全量回歸測試與（依要求）Commit
 1. 執行：
    - `(cd conversation_audio_pipeline/jp_audio_pipeline && .venv/bin/pytest -v tests/test_pipeline.py)`
    - `uv run --with fugashi --with unidic-lite python3 verify_grammar.py`
    - `/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc test_conjugation_engine.js`
-2. 確認 `git status -u --short` 無任何 `input/`、`output/`、`voicevox_engine/`、`*.zip` 洩漏。
+2. 確認 `git status -u --short` 無任何 `input/`、`output/`、`state.json`、`voicevox_engine/`、`*.zip` 洩漏。
 3. 若本次有異動到**公開檔案**（例如更新 `README.md`、`index.html`、`src/*.py`、`vocab_N*.js`、`audio/tts_manifest.json`）且使用者要求 commit，依照倉庫 Conventional Commits + `Signed-off-by` 格式提交（預設不主動 `git push`）。

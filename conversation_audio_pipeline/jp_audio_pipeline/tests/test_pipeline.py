@@ -15,6 +15,7 @@ from src.stage2_compile import (
     sanitize_inline_jp_tags,
     split_podcast_tokens,
 )
+from src.state import format_scan_report, load_state, md5_of, record_state_entry, scan_input_dir
 from src.tts_backends import (
     DualTTSBackend,
     format_edge_rate,
@@ -360,3 +361,61 @@ def test_lint_grammar_quality_flags_thin_explanations() -> None:
         "- 🔍 文法：〜てた（口語縮約：〜ていた）｜待つ→待って（て形）＋いた→待っていた，口語省略い變成「待ってた」，表示一直在等的過去持續狀態。 [U40, U17]\n"
     )
     assert lint_grammar_quality(rich) == []
+
+
+def test_state_tracking_scan_duplicate_skip_and_change(tmp_path: Path) -> None:
+    in_root = tmp_path / "input"
+    cat_dir = in_root / "校園生活"
+    cat_dir.mkdir(parents=True)
+    state_path = tmp_path / "state.json"
+
+    # 模擬已歸檔＋文法重寫後的課程
+    processed_file = cat_dir / "01_放學後.txt"
+    processed_file.write_text("重寫文法後的內容\n", encoding="utf-8")
+    raw_orig_file = tmp_path / "orig_raw.txt"
+    raw_orig_file.write_text("NotebookLM 原始內容\n", encoding="utf-8")
+    raw_md5 = md5_of(raw_orig_file)
+
+    record_state_entry(
+        state_path=state_path,
+        key="校園生活/01_放學後.txt",
+        processed_path=processed_file,
+        lesson_id="校園生活__01_放學後",
+        category="校園生活",
+        title="放學後",
+        original_name="sample.txt",
+        raw_md5=raw_md5,
+    )
+
+    # 1. 全新狀態：無新檔、1 略過
+    r1 = scan_input_dir(in_root, state_path)
+    assert r1["categories"] == ["校園生活"]
+    assert r1["new_root"] == []
+    assert r1["duplicate_root"] == []
+    assert r1["changed"] == []
+    assert len(r1["skipped"]) == 1
+    assert "全部已是最新" in format_scan_report(r1)
+
+    # 2. 使用者再丟一份原始內容相同的檔到 input/ 根目錄 → 應識別為重複檔
+    dup_drop = in_root / "又貼一次.txt"
+    dup_drop.write_text("NotebookLM 原始內容\n", encoding="utf-8")
+    # 3. 使用者再丟一份全新的 .md 檔 → 應識別為待處理新檔
+    new_drop = in_root / "咖啡廳閒聊.md"
+    new_drop.write_text("全新咖啡廳對話\n", encoding="utf-8")
+
+    r2 = scan_input_dir(in_root, state_path)
+    assert [x["path"] for x in r2["new_root"]] == ["咖啡廳閒聊.md"]
+    assert len(r2["duplicate_root"]) == 1
+    assert r2["duplicate_root"][0]["matched_key"] == "校園生活/01_放學後.txt"
+    assert r2["duplicate_root"][0]["matched_by"] == "raw_md5"
+
+    # 4. 使用者手動修改既有已歸檔檔案 → 應識別為 changed
+    processed_file.write_text("重寫文法後的內容（手動微調）\n", encoding="utf-8")
+    r3 = scan_input_dir(in_root, state_path)
+    assert [x["path"] for x in r3["changed"]] == ["校園生活/01_放學後.txt"]
+    assert r3["skipped"] == []
+
+    # 5. state.json 內保留了原始檔名與 raw_md5
+    st = load_state(state_path)
+    assert st["校園生活/01_放學後.txt"]["original_name"] == "sample.txt"
+    assert st["校園生活/01_放學後.txt"]["raw_md5"] == raw_md5

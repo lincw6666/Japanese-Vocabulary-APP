@@ -2,6 +2,7 @@
 .cache_audio/
 input/
 output/
+state.json
 .env
 __pycache__/
 .pytest_cache/

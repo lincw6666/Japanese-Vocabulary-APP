@@ -11,6 +11,15 @@ from dotenv import load_dotenv
 from src.models import LessonScript, RawLesson
 from src.parser import expand_input_paths, infer_lesson_metadata, lint_grammar_quality, parse_lesson_files
 from src.stage2_compile import compile_dialogue_only, compile_lesson, rebuild_output_index
+from src.state import (
+    DEFAULT_INPUT_ROOT,
+    DEFAULT_STATE_PATH,
+    format_scan_report,
+    format_status_report,
+    load_state,
+    record_state_entry,
+    scan_input_dir,
+)
 from src.tts_backends import DualTTSBackend
 
 
@@ -19,8 +28,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="macOS ARM64 零 API Key 混合雙引擎日語教學音訊管線"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--scan", action="store_true", help="掃描 input/ 與 state.json，列出新檔、重複檔、異動檔與已略過檔")
+    mode.add_argument("--status", action="store_true", help="顯示 state.json 內所有已記錄的對話教材")
+    mode.add_argument("--record-state", action="store_true", help="將已完成編譯的 --input 檔案寫入／更新 state.json")
     mode.add_argument("--parse", action="store_true", help="執行 Step 1：解析單一或多個教材文本並產出 raw_blocks.json")
     mode.add_argument("--compile", action="store_true", help="執行編譯：預設為純對話單句 MP3（加 --with-podcast 才併編 Podcast）")
+
+    parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT, help="--scan / --record-state 的輸入根目錄（預設 input）")
+    parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH, help="狀態追蹤檔路徑（預設 state.json）")
+    parser.add_argument("--raw-md5", default="", help="搭配 --record-state：記錄原始未重寫檔的 MD5（防重複丟檔）")
+    parser.add_argument("--original-name", default="", help="搭配 --record-state：記錄重新命名前的原始檔名")
 
     parser.add_argument("--with-podcast", action="store_true", help="搭配 --compile：改用 lesson_script.json 同時編譯整課 Podcast MP3")
     parser.add_argument("--all", action="store_true", help="搭配 --compile：編譯 output/ 內所有已解析的課程")
@@ -97,6 +114,52 @@ def resolve_compile_paths(
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = build_arg_parser().parse_args(argv)
+
+    if args.scan:
+        try:
+            result = scan_input_dir(input_root=args.input_root, state_path=args.state_file)
+        except Exception as exc:
+            print(f"❌ 掃描失敗：{exc}", file=sys.stderr)
+            return 1
+        print(format_scan_report(result))
+        return 0
+
+    if args.status:
+        try:
+            state = load_state(args.state_file)
+        except Exception as exc:
+            print(f"❌ 讀取狀態檔失敗：{exc}", file=sys.stderr)
+            return 1
+        print(format_status_report(state))
+        return 0
+
+    if args.record_state:
+        try:
+            expanded = expand_input_paths(args.input)
+            root_resolved = args.input_root.resolve()
+            for fpath in expanded:
+                resolved = fpath.resolve()
+                try:
+                    rel_key = resolved.relative_to(root_resolved).as_posix()
+                except ValueError:
+                    rel_key = fpath.as_posix()
+                entry = record_state_entry(
+                    state_path=args.state_file,
+                    key=rel_key,
+                    processed_path=fpath,
+                    lesson_id=args.lesson or "",
+                    category=args.category or "",
+                    title=args.title or "",
+                    original_name=args.original_name if len(expanded) == 1 else "",
+                    raw_md5=args.raw_md5 if len(expanded) == 1 else "",
+                )
+                print(
+                    f"✅ 已記錄狀態：{rel_key} → {entry['lesson_id']}（processed_md5={entry['processed_md5'][:8]}）"
+                )
+        except Exception as exc:
+            print(f"❌ 記錄狀態失敗：{exc}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.parse:
         try:

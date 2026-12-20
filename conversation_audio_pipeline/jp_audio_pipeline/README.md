@@ -12,13 +12,14 @@ macOS ARM64 在地化、零外部 API Key 的日語對話與單句語音自動�
 ```text
 jp_audio_pipeline/
 ├── .env.example             # 環境變數範本（VOICEVOX_URL / 選用 EDGE_VOICE_*）
-├── .gitignore               # 排除 .venv/、voicevox_engine/、.cache_audio/、output/ 等
+├── .gitignore               # 排除 .venv/、voicevox_engine/、.cache_audio/、state.json、output/ 等
 ├── pyproject.toml           # pytest 設定（pythonpath = ["."]）
 ├── requirements.txt         # Python 套件清單
-├── main.py                  # CLI 入口（--parse / --compile / --with-podcast）
+├── main.py                  # CLI 入口（--scan / --status / --record-state / --parse / --compile / --with-podcast）
 ├── README.md                # 本操作手冊（SOP）
+├── state.json               # 本機匯入紀錄（raw_md5 / processed_md5，不進 git）
 ├── input/
-│   └── sample_lesson.txt    # 測試教材範本（每課一個 .txt，建議可於頂端加「# 標題：課名」）
+│   └── sample_lesson.txt    # 測試教材範本（平時新檔直接丟 input/ 根目錄即可）
 ├── output/                  # 多課程輸出目錄（每課獨立資料夾，總目錄 index.json 供 App 讀取）
 │   ├── index.json
 │   └── sample_lesson/       # <lesson_slug>/：raw_blocks.json, lesson.json, lines/*.mp3
@@ -29,7 +30,8 @@ jp_audio_pipeline/
 │   ├── __init__.py
 │   ├── models.py            # Pydantic v2 Schema（RawLesson, LessonScript, CompiledLesson 等）
 │   ├── parser.py            # 確定性 Regex 文本解析器與漢字假名對齊
-│   ├── tts_backends.py      # VOICEVOX / edge-tts 雙引擎封裝、靜音裁切與 EBU R128 正規化
+│   ├── state.py             # 雙重 MD5 狀態追蹤（scan / status / record-state）
+│   ├── tts_backends.py      # Edge TTS（預設）/ VOICEVOX 引擎封裝、靜音裁切與 EBU R128 正規化
 │   └── stage2_compile.py    # 單句 MP3 輸出、多課程索引與可選 Podcast 狀態機
 └── tests/
     └── test_pipeline.py     # 解析器、對齊、標籤防呆、聲線解析與多課程單元測試
@@ -68,11 +70,18 @@ cd /Users/chengwei/Documents/Japanese-Vocabulary-APP/conversation_audio_pipeline
 
 ## 三、 日常新增對話課程 SOP（不含 Podcast）
 
-> **快速模式（推薦）**：若你是從 **Gemini NotebookLM** 貼出對話教材，直接把原始 `.txt` 放進 `input/<分類>/` 後，在對話中輸入 **`/conversation-import`**，Agent 會自動協助檢查截斷、切分檔案、文法對齊、VOICEVOX 編譯與打包 `conversation_pack.zip`。
+> **快速模式（推薦）**：平常只要把新的對話檔（`.txt` / `.md`，例如從 **Gemini NotebookLM** 貼出的內容）直接丟進 `input/` 根目錄（不必自己建子資料夾或改檔名），再輸入 **`/conversation-import`**，Agent 會執行 `--scan` 只挑出新增或異動的檔案，一次跟你確認「分類資料夾＋重新命名檔名＋切分方式與課名」，接著自動歸檔、深化文法講解、補齊單字庫與音檔、以 Edge TTS 編譯、打包 `conversation_pack.zip` 並寫入 `state.json`。
 
-### Step 0｜準備對話教材文本（支援 NotebookLM Markdown、單／多行格式、多檔合併）
+### Step 0｜確認新檔狀態與準備教材文本（支援 NotebookLM Markdown、單／多行格式、多檔合併）
 
-可依照課本或系列，選擇下列任一種目錄擺放方式（皆以每份 `.txt` 檔承載對話內容）：
+平常直接把新檔丟進 `input/` 即可；可用下列指令隨時查看進度：
+
+```bash
+.venv/bin/python main.py --scan     # 掃描新檔、重複檔、異動檔與已略過檔
+.venv/bin/python main.py --status   # 查看 state.json 所有已記錄的課程
+```
+
+歸檔後的目錄擺放方式（Agent 會自動整理）：
 
 1. **獨立課程**：`input/sample_lesson.txt` ➔ 分類為 `未分類`、課程名為 `sample_lesson`。
 2. **分類＋單檔課程**：`input/校園生活/02_社團活動.txt` ➔ 分類為 `校園生活`、課程名為 `02_社團活動`。
@@ -119,23 +128,30 @@ cd /Users/chengwei/Documents/Japanese-Vocabulary-APP/conversation_audio_pipeline
 
 ---
 
-### Step 2｜啟動 VOICEVOX Engine 並生成單句語音（`--compile`）
+### Step 2｜生成單句語音（`--compile`）
 
-1. **開啟終端機分頁 1，啟動本地 VOICEVOX Engine**（僅綁定本機迴路 `127.0.0.1:50021`）：
-   ```bash
-   ./voicevox_engine/run --host 127.0.0.1 --port 50021
-   ```
-   看到 `Uvicorn running on http://127.0.0.1:50021` 代表服務已就緒。
-2. **開啟終端機分頁 2，執行對話單句編譯**：
-   ```bash
-   # 編譯指定課程：
-   .venv/bin/python main.py --compile --lesson 校園生活__01_下課閒聊
-   # 或一次批次編譯 output/ 內全部已解析的課程：
-   .venv/bin/python main.py --compile --all
-   ```
-   - 預設僅使用 VOICEVOX 生成每句對話的單句音檔 `output/<lesson>/lines/*.mp3`、UI 資料 `lesson.json`，並更新總目錄 `output/index.json`。
-   - **快取重入**：已合成過的句子會快取於 `.cache_audio/`，重跑 `--all` 也幾乎秒過。
-3. **編譯完成後關閉 VOICEVOX Engine**：回到終端機分頁 1 按 `Ctrl+C` 即可停止，不需常駐背景佔用記憶體。
+預設使用免安裝的 **Edge TTS 日語聲優**（`--jp-backend edge`：`翔太 → ja-JP-KeitaNeural`、`美咲 → ja-JP-NanamiNeural`），不需啟動任何本機服務：
+
+```bash
+# 編譯指定課程：
+.venv/bin/python main.py --compile --lesson 校園生活__01_下課閒聊
+# 或一次批次編譯 output/ 內全部已解析的課程：
+.venv/bin/python main.py --compile --all
+```
+
+- 預設僅生成每句對話的單句音檔 `output/<lesson>/lines/*.mp3`、UI 資料 `lesson.json`，並更新總目錄 `output/index.json`。
+- **快取重入**：已合成過的句子會快取於 `.cache_audio/`，重跑幾乎秒過。
+- **選用 VOICEVOX 模式**：若自行啟動了本地 VOICEVOX Engine（`127.0.0.1:50021`），可加上 `--jp-backend voicevox` 切換。
+
+完成編譯後可更新狀態紀錄（下次 `--scan` 會自動略過未變動的檔案）：
+
+```bash
+.venv/bin/python main.py --record-state \
+  --input input/<分類>/<新檔名>.txt \
+  --lesson <slug> \
+  --category "<分類>" \
+  --title "<課名>"
+```
 
 ---
 
