@@ -9,10 +9,23 @@ from .models import DialogueLine, GrammarPoint, RawBlock, RawLesson, RubySegment
 CATEGORY_RE = re.compile(r"^#\s*分類[：:]\s*(.+?)\s*$")
 TITLE_RE = re.compile(r"^#\s*標題[：:]\s*(.+?)\s*$")
 SECTION_RE = re.compile(r"^#\s*小節[：:]\s*(.+?)\s*$")
+TAGS_RE = re.compile(r"^#\s*(?:標籤|标签|tags?)[：:]\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def parse_tags_str(raw: str) -> list[str]:
+    """將逗號／頓號分隔的標籤字串解析為去重且保留順序的清單。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in re.split(r"[,，、]+", raw):
+        tag = part.strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return out
 MD_SECTION_RE = re.compile(r"^#{4,6}\s*(?:📍\s*)?(.+?)\s*$")
 MD_TITLE_RE = re.compile(r"^#{1,3}\s*(?:🎬\s*)?(.+?)\s*$")
 HR_RE = re.compile(r"^-{3,}$")
-INTRO_RE = re.compile(r"^人物設定[：:]")
+INTRO_RE = re.compile(r"^(?:人物設定|劇情銜接)[：:]")
 HEADER_RE = re.compile(
     r"^(\d+)[｜|]\s*(.+?)日文[：:]\s*(.+?)\s*假名[：:]\s*(.+?)\s*中文[：:]\s*(.+?)\s*$"
 )
@@ -299,14 +312,16 @@ def parse_lesson_text(
     title: str = "",
     default_category: str = "未分類",
     default_title: str = "",
+    tags: list[str] | None = None,
 ) -> RawLesson:
-    """解析單份日語教材純文字，支援 `# 分類：`、`# 標題：`、`# 小節：` 註解並切塊為 RawLesson。"""
+    """解析單份日語教材純文字，支援 `# 分類：`、`# 標題：`、`# 標籤：`、`# 小節：` 註解並切塊為 RawLesson。"""
     if block_size < 1:
         raise ValueError(f"block_size 必須 >= 1，收到：{block_size}")
 
     resolved_id = lesson_id or (Path(source_file).stem if source_file else "")
     header_cat = ""
     header_title = ""
+    header_tags: list[str] = []
     active_section = ""
     lines: list[DialogueLine] = []
     current: dict | None = None
@@ -347,6 +362,13 @@ def parse_lesson_text(
         title_match = TITLE_RE.match(line)
         if title_match and current is None:
             header_title = header_title or title_match.group(1).strip()
+            continue
+
+        tags_match = TAGS_RE.match(line)
+        if tags_match and current is None:
+            for t in parse_tags_str(tags_match.group(1)):
+                if t not in header_tags:
+                    header_tags.append(t)
             continue
 
         sec_match = SECTION_RE.match(line) or MD_SECTION_RE.match(line)
@@ -494,10 +516,16 @@ def parse_lesson_text(
         RawBlock(block_id=idx + 1, dialogue_lines=lines[offset : offset + block_size])
         for idx, offset in enumerate(range(0, len(lines), block_size))
     ]
+    merged_tags: list[str] = []
+    for t in (header_tags + (tags or [])):
+        clean = t.strip()
+        if clean and clean not in merged_tags:
+            merged_tags.append(clean)
     return RawLesson(
         lesson_id=resolved_id,
         category=category or header_cat or default_category or "未分類",
         title=title or header_title or default_title or resolved_id or "untitled",
+        tags=merged_tags,
         source_file=source_file,
         block_size=block_size,
         blocks=blocks,
@@ -511,6 +539,7 @@ def parse_lesson_files(
     category: str = "",
     title: str = "",
     input_root: Path | None = None,
+    tags: list[str] | None = None,
 ) -> RawLesson:
     """讀取一個或多個 .txt 檔（或資料夾）並合併成單一課程：多檔時自動補上小節名稱並連續重編 line_id。"""
     files = expand_input_paths(inputs)
@@ -520,6 +549,7 @@ def parse_lesson_files(
     merged_lines: list[DialogueLine] = []
     first_file_cat = ""
     first_file_title = ""
+    collected_tags: list[str] = []
 
     for f_idx, fpath in enumerate(files):
         parsed = parse_lesson_text(
@@ -534,6 +564,9 @@ def parse_lesson_files(
             first_file_cat = parsed.category
             if parsed.title != resolved_id:
                 first_file_title = parsed.title
+        for t in parsed.tags:
+            if t not in collected_tags:
+                collected_tags.append(t)
 
         file_section = parsed.title if (parsed.title and parsed.title != resolved_id) else fpath.stem
         for block in parsed.blocks:
@@ -554,11 +587,13 @@ def parse_lesson_files(
     ]
     resolved_cat = category or first_file_cat or inferred_cat or "未分類"
     resolved_title = title or (inferred_title if len(files) > 1 else (first_file_title or inferred_title)) or resolved_id
+    resolved_tags = list(tags) if tags else collected_tags
 
     return RawLesson(
         lesson_id=resolved_id,
         category=resolved_cat,
         title=resolved_title,
+        tags=resolved_tags,
         source_file=", ".join(str(f) for f in files),
         block_size=block_size,
         blocks=blocks,
@@ -571,6 +606,7 @@ def parse_lesson_file(
     lesson_id: str = "",
     category: str = "",
     title: str = "",
+    tags: list[str] | None = None,
 ) -> RawLesson:
     """從單一檔案（或資料夾）讀取日語教材文本並解析為 RawLesson。"""
     return parse_lesson_files(
@@ -579,6 +615,7 @@ def parse_lesson_file(
         lesson_id=lesson_id,
         category=category,
         title=title,
+        tags=tags,
     )
 
 

@@ -59,6 +59,7 @@ def record_state_entry(
     lesson_id: str,
     category: str = "",
     title: str = "",
+    tags: list[str] | None = None,
     original_name: str = "",
     raw_md5: str = "",
     status: str = "compiled",
@@ -77,6 +78,7 @@ def record_state_entry(
         "lesson_id": lesson_id or prev.get("lesson_id") or "",
         "category": category or prev.get("category") or "",
         "title": title or prev.get("title") or "",
+        "tags": list(tags) if tags is not None else list(prev.get("tags") or []),
         "status": status,
         "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
@@ -248,5 +250,7 @@ def format_status_report(state: dict[str, dict[str, Any]]) -> str:
         orig_note = f"（原檔：{orig}）" if orig and orig != Path(key).name else ""
         status = info.get("status") or "compiled"
         updated = info.get("updated_at") or ""
-        lines.append(f"  - [{cat}] {key}{orig_note} → {info.get('lesson_id', '')} | {title} [{status}] {updated}")
+        tags = info.get("tags") or []
+        tag_note = f" #{',#'.join(tags)}" if tags else ""
+        lines.append(f"  - [{cat}] {key}{orig_note} → {info.get('lesson_id', '')} | {title}{tag_note} [{status}] {updated}")
     return "\n".join(lines)

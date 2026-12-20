@@ -93,8 +93,14 @@ async def probe_duration_ms(audio_path: Path) -> float:
     return float(out.strip()) * 1000.0
 
 
+def _natural_index_key(item: LessonIndexItem) -> tuple:
+    cat_key = tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", item.category))
+    id_key = tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", item.id))
+    return (1 if item.category == "未分類" else 0, cat_key, id_key)
+
+
 def rebuild_output_index(output_root: Path) -> LessonIndex:
-    """掃描 output/*/lesson.json，重建 output/index.json 課程總目錄。"""
+    """掃描 output/*/lesson.json，重建 output/index.json 課程總目錄（依劇情與單元編號自然排序）。"""
     items: list[LessonIndexItem] = []
     if output_root.is_dir():
         for lesson_json in sorted(output_root.glob("*/lesson.json")):
@@ -106,6 +112,7 @@ def rebuild_output_index(output_root: Path) -> LessonIndex:
                     id=compiled.id,
                     category=compiled.category,
                     title=compiled.title,
+                    tags=compiled.tags,
                     speakers=compiled.speakers,
                     line_count=len(compiled.lines),
                     duration_ms=compiled.total_duration_ms,
@@ -115,7 +122,7 @@ def rebuild_output_index(output_root: Path) -> LessonIndex:
                 )
             )
 
-    items.sort(key=lambda x: (x.category, x.id))
+    items.sort(key=_natural_index_key)
     index = LessonIndex(lessons=items)
     output_root.mkdir(parents=True, exist_ok=True)
     (output_root / "index.json").write_text(index.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -172,6 +179,7 @@ async def compile_dialogue_only(
         id=resolved_id,
         category=raw_lesson.category,
         title=resolved_title,
+        tags=raw_lesson.tags,
         speakers=speakers,
         total_duration_ms=0,
         podcast_audio="",
@@ -363,6 +371,7 @@ async def compile_lesson(
         id=resolved_id,
         category=script.category,
         title=resolved_title,
+        tags=script.tags,
         speakers=speakers,
         total_duration_ms=total_ms,
         podcast_audio=output_mp3.name,

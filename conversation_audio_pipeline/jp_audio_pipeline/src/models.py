@@ -58,6 +58,7 @@ class RawLesson(BaseModel):
     lesson_id: str = ""
     category: str = "未分類"
     title: str = ""
+    tags: list[str] = Field(default_factory=list)
     source_file: str
     block_size: int = 3
     blocks: list[RawBlock]
@@ -89,6 +90,7 @@ class LessonScript(BaseModel):
     lesson_id: str = ""
     category: str = "未分類"
     title: str = ""
+    tags: list[str] = Field(default_factory=list)
     source_file: str
     block_size: int = 3
     blocks: list[ScriptBlock]
@@ -131,6 +133,7 @@ class CompiledLesson(BaseModel):
     id: str
     category: str = "未分類"
     title: str
+    tags: list[str] = Field(default_factory=list)
     speakers: list[str]
     total_duration_ms: int = 0
     podcast_audio: str = ""
@@ -143,6 +146,7 @@ class LessonIndexItem(BaseModel):
     id: str
     category: str = "未分類"
     title: str
+    tags: list[str] = Field(default_factory=list)
     speakers: list[str]
     line_count: int
     duration_ms: int = 0

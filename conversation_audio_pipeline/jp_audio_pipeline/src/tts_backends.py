@@ -20,6 +20,9 @@ VOICEVOX_ROLE_MAP: dict[str, tuple[str, str]] = {
 EDGE_JP_ROLE_MAP: dict[str, tuple[str, str]] = {
     "翔太": ("ja-JP-KeitaNeural", "+0%"),
     "美咲": ("ja-JP-NanamiNeural", "+0%"),
+    "店員": ("ja-JP-NanamiNeural", "+0%"),
+    "翔太媽媽": ("ja-JP-NanamiNeural", "-4%"),
+    "美咲媽媽": ("ja-JP-NanamiNeural", "-4%"),
     "instructor": ("ja-JP-NanamiNeural", "+0%"),
 }
 
@@ -37,15 +40,19 @@ CACHE_PROFILE = "v2_trim"
 
 def resolve_edge_jp_voices() -> dict[str, tuple[str, str]]:
     """依預設值與環境變數（EDGE_JP_VOICE_*）解析日文對話角色的 Edge TTS 聲線。"""
-    default_shota, rate_shota = EDGE_JP_ROLE_MAP["翔太"]
-    default_misaki, rate_misaki = EDGE_JP_ROLE_MAP["美咲"]
-    default_inst, rate_inst = EDGE_JP_ROLE_MAP["instructor"]
     fallback_voice = os.getenv("EDGE_JP_VOICE_DEFAULT")
-    return {
-        "翔太": (os.getenv("EDGE_JP_VOICE_SHOTA") or fallback_voice or default_shota, rate_shota),
-        "美咲": (os.getenv("EDGE_JP_VOICE_MISAKI") or fallback_voice or default_misaki, rate_misaki),
-        "instructor": (os.getenv("EDGE_JP_VOICE_INSTRUCTOR") or fallback_voice or default_inst, rate_inst),
+    env_override = {
+        "翔太": "EDGE_JP_VOICE_SHOTA",
+        "美咲": "EDGE_JP_VOICE_MISAKI",
+        "店員": "EDGE_JP_VOICE_CLERK",
+        "instructor": "EDGE_JP_VOICE_INSTRUCTOR",
     }
+    resolved: dict[str, tuple[str, str]] = {}
+    for role, (default_voice, default_rate) in EDGE_JP_ROLE_MAP.items():
+        env_key = env_override.get(role)
+        voice = (os.getenv(env_key) if env_key else None) or fallback_voice or default_voice
+        resolved[role] = (voice, default_rate)
+    return resolved
 
 
 def format_edge_rate(speed: float, base_rate: str = "+0%") -> str:

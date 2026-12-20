@@ -9,7 +9,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.models import LessonScript, RawLesson
-from src.parser import expand_input_paths, infer_lesson_metadata, lint_grammar_quality, parse_lesson_files
+from src.parser import (
+    expand_input_paths,
+    infer_lesson_metadata,
+    lint_grammar_quality,
+    parse_lesson_files,
+    parse_tags_str,
+)
 from src.stage2_compile import compile_dialogue_only, compile_lesson, rebuild_output_index
 from src.state import (
     DEFAULT_INPUT_ROOT,
@@ -42,8 +48,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--with-podcast", action="store_true", help="搭配 --compile：改用 lesson_script.json 同時編譯整課 Podcast MP3")
     parser.add_argument("--all", action="store_true", help="搭配 --compile：編譯 output/ 內所有已解析的課程")
     parser.add_argument("--lesson", default=None, help="課程代號（決定 output/<lesson>/ 目錄名稱；未指定時自動由輸入路徑推導）")
-    parser.add_argument("--category", default=None, help="搭配 --parse：覆蓋課程分類（如「校園生活」）")
-    parser.add_argument("--title", default=None, help="搭配 --parse：覆蓋課程標題")
+    parser.add_argument("--category", default=None, help="搭配 --parse：覆蓋劇情名稱（如「翔太與美咲的日常」）")
+    parser.add_argument("--title", default=None, help="搭配 --parse：覆蓋單元標題")
+    parser.add_argument("--tags", default="", help="搭配 --parse / --record-state：單元標籤（逗號或頓號分隔，如「校園生活,超商購物」）")
     parser.add_argument(
         "--input",
         nargs="+",
@@ -150,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                     lesson_id=args.lesson or "",
                     category=args.category or "",
                     title=args.title or "",
+                    tags=parse_tags_str(args.tags) if args.tags else None,
                     original_name=args.original_name if len(expanded) == 1 else "",
                     raw_md5=args.raw_md5 if len(expanded) == 1 else "",
                 )
@@ -170,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 lesson_id=slug,
                 category=args.category or "",
                 title=args.title or "",
+                tags=parse_tags_str(args.tags) if args.tags else None,
             )
         except Exception as exc:
             print(f"❌ 解析失敗：{exc}", file=sys.stderr)

@@ -333,6 +333,18 @@ def test_edge_jp_defaults_and_zero_voicevox_init(monkeypatch: pytest.MonkeyPatch
     voices = resolve_edge_jp_voices()
     assert voices["翔太"] == ("ja-JP-KeitaNeural", "+0%")
     assert voices["美咲"] == ("ja-JP-NanamiNeural", "+0%")
+    assert voices["店員"] == ("ja-JP-NanamiNeural", "+0%")
+    assert voices["翔太媽媽"] == ("ja-JP-NanamiNeural", "-4%")
+    assert voices["美咲媽媽"] == ("ja-JP-NanamiNeural", "-4%")
+
+    # 確認劇情銜接前言列會自動略過
+    with_intro = parse_lesson_text(
+        "### 🎬 第 2 輪\n"
+        "> **劇情銜接**：延續上一輪對話。\n"
+        "---\n"
+        "101｜翔太日文：着いたね。假名：ついたね。中文：到了呢。\n"
+    )
+    assert len(with_intro.blocks[0].dialogue_lines) == 1
 
     monkeypatch.setenv("EDGE_JP_VOICE_SHOTA", "ja-JP-NanamiNeural")
     overridden = resolve_edge_jp_voices()
@@ -419,3 +431,64 @@ def test_state_tracking_scan_duplicate_skip_and_change(tmp_path: Path) -> None:
     st = load_state(state_path)
     assert st["校園生活/01_放學後.txt"]["original_name"] == "sample.txt"
     assert st["校園生活/01_放學後.txt"]["raw_md5"] == raw_md5
+
+
+def test_tags_parsing_override_and_natural_index_sort(tmp_path: Path) -> None:
+    parsed = parse_lesson_text(
+        "# 分類：翔太與美咲的日常\n"
+        "# 標題：01 放學後\n"
+        "# 標籤：校園生活, 超商購物、校園生活\n"
+        "001｜翔太日文：帰ろう。假名：かえろう。中文：回去吧。\n"
+    )
+    assert parsed.category == "翔太與美咲的日常"
+    assert parsed.title == "01 放學後"
+    assert parsed.tags == ["校園生活", "超商購物"]
+
+    # CLI/參數顯式 tags 應覆蓋檔頭標籤
+    src = tmp_path / "ep.txt"
+    src.write_text(
+        "# 標籤：舊標籤\n"
+        "001｜翔太日文：行こう。假名：いこう。中文：走吧。\n",
+        encoding="utf-8",
+    )
+    overridden = parse_lesson_file(src, tags=["美食餐廳", "休閒娛樂"])
+    assert overridden.tags == ["美食餐廳", "休閒娛樂"]
+
+    # rebuild_output_index 應保留 tags 且自然排序（01, 02, 10，未分類置後）
+    for slug, cat, title, tags in [
+        ("sample_lesson", "未分類", "sample_lesson", []),
+        ("日常__10_第十集", "日常", "10 第十集", ["日常生活"]),
+        ("日常__02_第二集", "日常", "02 第二集", ["購物逛街"]),
+        ("日常__01_第一集", "日常", "01 第一集", ["校園生活"]),
+    ]:
+        d = tmp_path / slug
+        d.mkdir()
+        c = CompiledLesson(
+            id=slug,
+            category=cat,
+            title=title,
+            tags=tags,
+            speakers=["翔太"],
+            lines=[
+                CompiledLine(
+                    line_id="001",
+                    speaker="翔太",
+                    jp_text="はい。",
+                    kana_text="はい。",
+                    cn_text="好的。",
+                    block_id=1,
+                    line_audio="lines/001.mp3",
+                )
+            ],
+        )
+        (d / "lesson.json").write_text(c.model_dump_json(indent=2), encoding="utf-8")
+
+    idx = rebuild_output_index(tmp_path)
+    assert [x.id for x in idx.lessons] == [
+        "日常__01_第一集",
+        "日常__02_第二集",
+        "日常__10_第十集",
+        "sample_lesson",
+    ]
+    assert idx.lessons[0].tags == ["校園生活"]
+    assert idx.lessons[1].tags == ["購物逛街"]
