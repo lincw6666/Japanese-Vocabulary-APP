@@ -11,11 +11,11 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- 自動讀取同資料夾下的單字庫 -->
-    <script src="vocab_N1.js?v=20261218" onerror="console.log('尚未建立 N1')"></script>
-    <script src="vocab_N2.js?v=20261218" onerror="console.log('尚未建立 N2')"></script>
-    <script src="vocab_N3.js?v=20261218" onerror="console.log('尚未建立 N3')"></script>
-    <script src="vocab_N4.js?v=20261218" onerror="console.log('尚未建立 N4')"></script>
-    <script src="vocab_N5.js?v=20261218" onerror="console.log('尚未建立 N5')"></script>
+    <script src="vocab_N1.js?v=20261220" onerror="console.log('尚未建立 N1')"></script>
+    <script src="vocab_N2.js?v=20261220" onerror="console.log('尚未建立 N2')"></script>
+    <script src="vocab_N3.js?v=20261220" onerror="console.log('尚未建立 N3')"></script>
+    <script src="vocab_N4.js?v=20261220" onerror="console.log('尚未建立 N4')"></script>
+    <script src="vocab_N5.js?v=20261220" onerror="console.log('尚未建立 N5')"></script>
 
     <!-- 文法資料庫（情境 S01~S08、心態寶典 U01~U39、挖空題庫）與詞類活用變化引擎 -->
     <script src="grammar_DB.js?v=20261218" onerror="console.log('尚未建立 grammar_DB.js')"></script>
@@ -269,9 +269,12 @@
             const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio, playbackRate } = props;
             const [index, setIndex] = useState(null); // null=載入中, false=失敗, {lessons:[]}
             const [category, setCategory] = useLocalState('convCategory', '__all__');
+            const [selectedTag, setSelectedTag] = useLocalState('convTag', '__all__');
             const [lessonId, setLessonId] = useLocalState('convLessonId', '');
             const [lesson, setLesson] = useState(null);
             const [lessonErr, setLessonErr] = useState('');
+            const [lessonMenuOpen, setLessonMenuOpen] = useState(false);
+            const lessonMenuRef = React.useRef(null);
             const [rubyMode, setRubyMode] = useLocalState('convRubyMode', 'hira'); // 'hira' | 'kata'
             const [actState, setActState] = useLocalState('convActive', { id: '', lineId: null });
             const activeLine = actState.id === lessonId ? actState.lineId : null;
@@ -328,19 +331,78 @@
                     ConversationStore.getManifest().then(applyManifest);
                     return;
                 }
-                fetch(CONV_OUTPUT_BASE + 'index.json')
+                fetch(CONV_OUTPUT_BASE + 'index.json', { cache: 'no-store' })
                     .then(r => { if (r.status === 404) return { lessons: [] }; if (!r.ok) throw new Error(r.status); return r.json(); })
                     .then(d => setIndex(d && Array.isArray(d.lessons) ? d : { lessons: [] }))
                     .catch(() => setIndex(false));
             }, []);
 
             const lessons = (index && index.lessons) || [];
-            const categories = useMemo(() => Array.from(new Set(lessons.map(l => l.category || '未分類'))).sort((a, b) => a.localeCompare(b, 'zh-Hant')), [lessons]);
-            const shownLessons = lessons.filter(l => category === '__all__' || (l.category || '未分類') === category);
+            const categories = useMemo(() => {
+                const uniq = Array.from(new Set(lessons.map(l => l.category || '未分類')));
+                return uniq.sort((a, b) => {
+                    if (a === '未分類' && b !== '未分類') return 1;
+                    if (b === '未分類' && a !== '未分類') return -1;
+                    return a.localeCompare(b, 'zh-Hant');
+                });
+            }, [lessons]);
+            const allTags = useMemo(() => {
+                const s = new Set();
+                lessons.forEach(l => (l.tags || []).forEach(t => { if (t) s.add(t); }));
+                return Array.from(s).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+            }, [lessons]);
+            const shownLessons = useMemo(() => lessons.filter(l => {
+                const catOk = category === '__all__' || (l.category || '未分類') === category;
+                const tagOk = selectedTag === '__all__' || (l.tags || []).indexOf(selectedTag) >= 0;
+                return catOk && tagOk;
+            }), [lessons, category, selectedTag]);
+            const selectedMeta = lessons.find(l => l.id === lessonId) || null;
+            const curLessonIdx = shownLessons.findIndex(x => x.id === lessonId);
+            const prevLesson = curLessonIdx > 0 ? shownLessons[curLessonIdx - 1] : null;
+            const nextLesson = (curLessonIdx >= 0 && curLessonIdx < shownLessons.length - 1) ? shownLessons[curLessonIdx + 1] : null;
+
+            const onSelectTag = (tag) => {
+                setLessonMenuOpen(false);
+                if (tag === '__all__' || selectedTag === tag) {
+                    setSelectedTag('__all__');
+                    return;
+                }
+                setSelectedTag(tag);
+                setCategory('__all__');
+            };
+            const onSelectStory = (nextCat) => {
+                setLessonMenuOpen(false);
+                setCategory(nextCat);
+                if (selectedTag !== '__all__') {
+                    const hasMatch = lessons.some(l => (nextCat === '__all__' || (l.category || '未分類') === nextCat) && (l.tags || []).indexOf(selectedTag) >= 0);
+                    if (!hasMatch) setSelectedTag('__all__');
+                }
+            };
+            const speakerBadgeCls = (sp) => {
+                if (sp === '翔太') return 'bg-sky-50 text-sky-700 border border-sky-200';
+                if (sp === '美咲') return 'bg-rose-50 text-rose-700 border border-rose-200';
+                if (sp === '店員') return 'bg-amber-50 text-amber-700 border border-amber-200';
+                if (sp && sp.indexOf('媽媽') >= 0) return 'bg-violet-50 text-violet-700 border border-violet-200';
+                return 'bg-slate-50 text-slate-700 border border-slate-200';
+            };
+
+            useEffect(() => {
+                if (!lessonMenuOpen) return;
+                const onDown = (e) => { if (lessonMenuRef.current && !lessonMenuRef.current.contains(e.target)) setLessonMenuOpen(false); };
+                const onKey = (e) => { if (e.key === 'Escape') setLessonMenuOpen(false); };
+                document.addEventListener('pointerdown', onDown);
+                document.addEventListener('keydown', onKey);
+                return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+            }, [lessonMenuOpen]);
+
             useEffect(() => {
                 if (!index) return;
                 if (category !== '__all__' && !categories.includes(category)) {
                     setCategory('__all__');
+                    return;
+                }
+                if (selectedTag !== '__all__' && !allTags.includes(selectedTag)) {
+                    setSelectedTag('__all__');
                     return;
                 }
                 if (shownLessons.length > 0 && (!lessonId || !shownLessons.some(x => x.id === lessonId))) {
@@ -348,7 +410,7 @@
                 } else if (shownLessons.length === 0 && lessonId) {
                     setLessonId('');
                 }
-            }, [index, category]);
+            }, [index, category, selectedTag, categories, allTags, shownLessons, lessonId]);
 
             // 載入課程 JSON 與單句音訊 URL（地端用檔案 URL；手機用 IndexedDB Blob URL）
             useEffect(() => {
@@ -365,7 +427,7 @@
                     try {
                         let data = null;
                         if (LYRICS_LOCAL_ONLY) {
-                            const r = await fetch(CONV_OUTPUT_BASE + encodeRelPath(meta.lesson_file));
+                            const r = await fetch(CONV_OUTPUT_BASE + encodeRelPath(meta.lesson_file), { cache: 'no-store' });
                             if (!r.ok) throw new Error('HTTP ' + r.status);
                             data = await r.json();
                         } else {
@@ -563,32 +625,99 @@
                         onEnded={() => setPlayingLineId('')}
                     />
 
-                    <div className="mb-3 flex gap-2 items-stretch">
+                    <div className="mb-2 flex gap-2 items-stretch">
                         <select
                             value={category}
-                            onChange={(e) => setCategory(e.target.value)}
+                            onChange={(e) => onSelectStory(e.target.value)}
                             style={{ flex: '1 1 0%', minWidth: 0 }}
                             className="p-3 pr-6 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer"
-                            aria-label="課程分類"
+                            aria-label="劇情選擇"
                         >
-                            <option value="__all__">不限定分類</option>
+                            <option value="__all__">全部劇情</option>
                             {categories.map(c => (
                                 <option key={c} value={c}>{c}</option>
                             ))}
                         </select>
-                        <select
-                            value={lessonId}
-                            onChange={(e) => setLessonId(e.target.value)}
-                            style={{ flex: '2 1 0%', minWidth: 0 }}
-                            className="p-3 pr-8 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer"
-                            aria-label="選擇對話課程"
-                        >
-                            {shownLessons.length === 0 ? <option value="">請選擇對話課程…</option> : shownLessons.map(l => {
-                                const catPrefix = (category === '__all__' && categories.length > 1) ? `[${l.category || '未分類'}] ` : '';
-                                return <option key={l.id} value={l.id}>{catPrefix}{l.title}（{l.line_count}句）</option>;
-                            })}
-                        </select>
+                        <div ref={lessonMenuRef} className="relative" style={{ flex: '2 1 0%', minWidth: 0 }}>
+                            <button
+                                type="button"
+                                onClick={() => setLessonMenuOpen(o => !o)}
+                                className="w-full h-full px-3 py-2.5 border border-slate-200 rounded-xl bg-white text-slate-700 text-sm font-bold shadow-sm outline-none focus:border-blue-500 cursor-pointer flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+                                aria-label="單元選擇"
+                                aria-expanded={lessonMenuOpen}
+                            >
+                                {selectedMeta ? (
+                                    <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                                        <span className="truncate">{selectedMeta.title}</span>
+                                        {(selectedMeta.tags || []).slice(0, 2).map(t => (
+                                            <span key={t} className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold flex-shrink-0 leading-tight">{t}</span>
+                                        ))}
+                                    </span>
+                                ) : (
+                                    <span className="text-slate-400 truncate">請選擇對話單元…</span>
+                                )}
+                                <i className={`fas fa-chevron-down text-[11px] text-slate-400 flex-shrink-0 transition-transform ${lessonMenuOpen ? 'rotate-180' : ''}`}></i>
+                            </button>
+                            {lessonMenuOpen && (
+                                <div className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-80 overflow-y-auto py-1">
+                                    {shownLessons.length === 0 ? (
+                                        <div className="px-3 py-3 text-xs text-slate-400 text-center">沒有符合條件的對話單元</div>
+                                    ) : shownLessons.map(l => {
+                                        const activeItem = l.id === lessonId;
+                                        return (
+                                            <button
+                                                type="button"
+                                                key={l.id}
+                                                onClick={() => { setLessonId(l.id); setLessonMenuOpen(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                                className={`w-full px-3 py-2.5 text-left transition-colors cursor-pointer border-b border-slate-50 last:border-b-0 ${activeItem ? 'bg-blue-50/80' : 'hover:bg-slate-50'}`}
+                                            >
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className={`text-sm truncate ${activeItem ? 'font-bold text-blue-700' : 'font-semibold text-slate-700'}`}>{l.title}</span>
+                                                    <span className="text-[10px] text-slate-400 flex-shrink-0">{l.line_count}句</span>
+                                                </div>
+                                                {((category === '__all__' && l.category) || (l.tags && l.tags.length > 0)) && (
+                                                    <div className="flex flex-wrap gap-1 mt-1">
+                                                        {category === '__all__' && l.category && (
+                                                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold leading-tight">{l.category}</span>
+                                                        )}
+                                                        {(l.tags || []).map(t => (
+                                                            <span key={t} className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold leading-tight">{t}</span>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
                     </div>
+
+                    {allTags.length > 0 && (
+                        <div className="mb-3 flex items-center gap-1.5 overflow-x-auto pb-1" style={{ scrollbarWidth: 'thin' }} aria-label="標籤篩選">
+                            <i className="fas fa-tags text-slate-400 text-xs flex-shrink-0 ml-0.5 mr-0.5"></i>
+                            <button
+                                type="button"
+                                onClick={() => onSelectTag('__all__')}
+                                className={`flex-shrink-0 px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer active:scale-95 ${selectedTag === '__all__' ? 'bg-slate-700 text-white border-slate-700 shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
+                            >
+                                全部標籤
+                            </button>
+                            {allTags.map(t => {
+                                const activeTag = selectedTag === t;
+                                return (
+                                    <button
+                                        type="button"
+                                        key={t}
+                                        onClick={() => onSelectTag(t)}
+                                        className={`flex-shrink-0 px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer active:scale-95 ${activeTag ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm' : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'}`}
+                                    >
+                                        {t}
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    )}
 
                     {!LYRICS_LOCAL_ONLY && index && (
                         <div className="bg-white p-4 rounded-2xl shadow-sm mb-3 text-center">
@@ -624,12 +753,27 @@
 
                     {lesson && (
                         <div className="pb-24">
-                            <div className="flex items-center justify-between gap-2 mb-3">
+                            <div className="flex items-start justify-between gap-2 mb-3">
                                 <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                        {lesson.category && <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">{lesson.category}</span>}
-                                        <span className="text-base font-bold text-slate-800 truncate">{lesson.title}</span>
+                                    <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                                        {lesson.category && (
+                                            <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                                <i className="fas fa-book-open text-[9px]"></i>{lesson.category}
+                                            </span>
+                                        )}
+                                        {(lesson.tags || []).map(t => (
+                                            <button
+                                                type="button"
+                                                key={t}
+                                                onClick={() => onSelectTag(t)}
+                                                className={`inline-flex items-center text-[11px] font-bold px-2 py-0.5 rounded-full border cursor-pointer transition-colors ${selectedTag === t ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'}`}
+                                                title={`篩選標籤：${t}`}
+                                            >
+                                                {t}
+                                            </button>
+                                        ))}
                                     </div>
+                                    <div className="text-base font-bold text-slate-800">{lesson.title}</div>
                                     <div className="text-xs text-slate-400 mt-0.5">點擊句子查看解析　·　點擊右側喇叭播放單句語音</div>
                                 </div>
                                 <button
@@ -655,7 +799,7 @@
                                                 <div className="min-w-0 flex-1">
                                                     <div className="flex items-center gap-1.5 mb-1">
                                                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">{ln.line_id}</span>
-                                                        <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${ln.speaker === '翔太' ? 'bg-sky-50 text-sky-700 border border-sky-200' : 'bg-rose-50 text-rose-700 border border-rose-200'}`}>{ln.speaker}</span>
+                                                        <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${speakerBadgeCls(ln.speaker)}`}>{ln.speaker}</span>
                                                     </div>
                                                     <div className="text-base font-bold text-slate-800 leading-loose">
                                                         {renderRubyText(ln)}
@@ -676,6 +820,31 @@
                                     </React.Fragment>
                                 );
                             })}
+
+                            {(prevLesson || nextLesson) && (
+                                <div className="mt-6 pt-4 border-t border-slate-200 grid grid-cols-2 gap-2.5">
+                                    {prevLesson ? (
+                                        <button
+                                            type="button"
+                                            onClick={() => { setLessonId(prevLesson.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                            className="p-3 rounded-xl bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-left transition-all cursor-pointer active:scale-95"
+                                        >
+                                            <div className="text-[11px] font-bold text-slate-400">← 上一集</div>
+                                            <div className="text-xs font-bold text-slate-700 truncate mt-0.5">{prevLesson.title}</div>
+                                        </button>
+                                    ) : <div></div>}
+                                    {nextLesson ? (
+                                        <button
+                                            type="button"
+                                            onClick={() => { setLessonId(nextLesson.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                            className="p-3 rounded-xl bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-right transition-all cursor-pointer active:scale-95"
+                                        >
+                                            <div className="text-[11px] font-bold text-blue-500">下一集 →</div>
+                                            <div className="text-xs font-bold text-slate-700 truncate mt-0.5">{nextLesson.title}</div>
+                                        </button>
+                                    ) : <div></div>}
+                                </div>
+                            )}
                         </div>
                     )}
                 </div>
