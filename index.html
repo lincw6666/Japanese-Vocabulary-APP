@@ -265,8 +265,65 @@
         const hiraToKata = (str) => String(str || '').replace(/[\u3041-\u3096]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60)).replace(/[\u309d-\u309e]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60));
         const encodeRelPath = (p) => String(p || '').split('/').map(encodeURIComponent).join('/');
 
+        // 永久記憶各課／各首歌的閱讀位置（存 localStorage，支援跨分頁與關掉 App 重開；純索引資訊，可安全雲端同步）
+        const ReadingPosStore = {
+            get(storageKey, itemId) {
+                if (!itemId) return null;
+                try {
+                    const map = JSON.parse(localStorage.getItem(storageKey) || 'null');
+                    return (map && map[itemId]) ? map[itemId] : null;
+                } catch (e) { return null; }
+            },
+            set(storageKey, itemId, pos) {
+                if (!itemId || !pos) return;
+                try {
+                    const map = JSON.parse(localStorage.getItem(storageKey) || '{}') || {};
+                    map[itemId] = pos;
+                    localStorage.setItem(storageKey, JSON.stringify(map));
+                } catch (e) {}
+            },
+            capture(selector) {
+                const nodes = document.querySelectorAll(selector);
+                if (!nodes || nodes.length === 0) return null;
+                const sticky = document.querySelector('.sticky.top-0');
+                const topBound = sticky ? sticky.getBoundingClientRect().bottom : 110;
+                let picked = nodes[0];
+                for (let i = 0; i < nodes.length; i++) {
+                    if (nodes[i].getBoundingClientRect().bottom > topBound + 4) {
+                        picked = nodes[i];
+                        break;
+                    }
+                }
+                const rect = picked.getBoundingClientRect();
+                return {
+                    y: Math.max(0, Math.round(window.scrollY || 0)),
+                    key: picked.getAttribute('data-line-key') || '',
+                    offset: Math.round(rect.top)
+                };
+            },
+            restore(selector, pos) {
+                if (!pos || (!pos.key && !(pos.y > 0))) {
+                    window.scrollTo(0, 0);
+                    return;
+                }
+                if (pos.key) {
+                    const nodes = document.querySelectorAll(selector);
+                    const targetKey = String(pos.key);
+                    for (let i = 0; i < nodes.length; i++) {
+                        if (nodes[i].getAttribute('data-line-key') === targetKey) {
+                            const off = typeof pos.offset === 'number' ? pos.offset : 120;
+                            const targetY = Math.max(0, Math.round((window.scrollY || 0) + nodes[i].getBoundingClientRect().top - off));
+                            window.scrollTo(0, targetY);
+                            return;
+                        }
+                    }
+                }
+                window.scrollTo(0, Math.max(0, pos.y || 0));
+            }
+        };
+
         function ConversationModule(props) {
-            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio, playbackRate } = props;
+            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio, playbackRate, isUnlocked } = props;
             const [index, setIndex] = useState(null); // null=載入中, false=失敗, {lessons:[]}
             const [category, setCategory] = useLocalState('convCategory', '__all__');
             const [selectedTag, setSelectedTag] = useLocalState('convTag', '__all__');
@@ -286,6 +343,9 @@
             const fileInputRef = React.useRef(null);
             const restoredRef = React.useRef('');
             const leavingRef = React.useRef(false);
+            const readyToSaveRef = React.useRef(false);
+            const lastPosRef = React.useRef(null);
+            const saveTimerRef = React.useRef(null);
 
             // 單句音訊狀態
             const lineAudioRef = React.useRef(null);
@@ -419,9 +479,12 @@
                 pauseAllConvAudio();
                 setLessonErr('');
                 setLineUrls({});
+                readyToSaveRef.current = false;
+                lastPosRef.current = null;
+                setLesson(null);
 
                 const meta = lessons.find(x => x.id === lessonId);
-                if (!meta) { setLesson(null); return; }
+                if (!meta) return;
 
                 const load = async () => {
                     try {
@@ -466,20 +529,59 @@
                 };
             }, [lessonId, index]);
 
-            // 記錄並還原捲動位置（跳往文法課程後可返回原地）
+            // 永久記憶並還原每課閱讀位置（跨分頁、切換集數、關掉 App 重開皆可回到原位）
             useEffect(() => {
-                const save = () => { if (leavingRef.current) return; try { sessionStorage.setItem('convScroll', JSON.stringify({ id: lessonId, y: window.scrollY })); } catch (e) {} };
-                window.addEventListener('scroll', save, { passive: true });
-                return () => { save(); window.removeEventListener('scroll', save); };
+                const flush = () => {
+                    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+                    if (lessonId && lastPosRef.current) ReadingPosStore.set('convScrollMap', lessonId, lastPosRef.current);
+                };
+                const onScroll = () => {
+                    if (!readyToSaveRef.current || leavingRef.current || !lessonId) return;
+                    const pos = ReadingPosStore.capture('[data-conv-line]');
+                    if (!pos) return;
+                    lastPosRef.current = pos;
+                    if (!saveTimerRef.current) {
+                        saveTimerRef.current = setTimeout(() => {
+                            saveTimerRef.current = null;
+                            if (lessonId && lastPosRef.current) ReadingPosStore.set('convScrollMap', lessonId, lastPosRef.current);
+                        }, 150);
+                    }
+                };
+                const onHide = () => { if (document.visibilityState === 'hidden') flush(); };
+                window.addEventListener('scroll', onScroll, { passive: true });
+                window.addEventListener('pagehide', flush);
+                document.addEventListener('visibilitychange', onHide);
+                return () => {
+                    window.removeEventListener('scroll', onScroll);
+                    window.removeEventListener('pagehide', flush);
+                    document.removeEventListener('visibilitychange', onHide);
+                    flush();
+                };
             }, [lessonId]);
             useEffect(() => {
-                if (!lesson || restoredRef.current === lessonId) return;
-                restoredRef.current = lessonId;
-                try {
-                    const sv = JSON.parse(sessionStorage.getItem('convScroll') || 'null');
-                    if (sv && sv.id === lessonId && sv.y > 0) requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, sv.y)));
-                } catch (e) {}
-            }, [lesson, lessonId]);
+                if (!lesson || lesson.id !== lessonId) return;
+                const restoredKey = lessonId + '|' + (isUnlocked ? '1' : '0');
+                if (restoredRef.current === restoredKey) return;
+                restoredRef.current = restoredKey;
+                readyToSaveRef.current = false;
+                const sv = ReadingPosStore.get('convScrollMap', lessonId);
+                let raf1 = 0, raf2 = 0, settleTimer = 0;
+                raf1 = requestAnimationFrame(() => {
+                    raf2 = requestAnimationFrame(() => {
+                        ReadingPosStore.restore('[data-conv-line]', sv);
+                        settleTimer = setTimeout(() => {
+                            if (sv) ReadingPosStore.restore('[data-conv-line]', sv);
+                            lastPosRef.current = ReadingPosStore.capture('[data-conv-line]');
+                            readyToSaveRef.current = true;
+                        }, 120);
+                    });
+                });
+                return () => {
+                    if (raf1) cancelAnimationFrame(raf1);
+                    if (raf2) cancelAnimationFrame(raf2);
+                    if (settleTimer) clearTimeout(settleTimer);
+                };
+            }, [lesson, lessonId, isUnlocked]);
 
             const importPack = async (file) => {
                 if (!file) return;
@@ -532,7 +634,8 @@
 
             const goCourse = (id) => {
                 pauseAllConvAudio();
-                try { sessionStorage.setItem('convScroll', JSON.stringify({ id: lessonId, y: window.scrollY })); } catch (e) {}
+                const pos = ReadingPosStore.capture('[data-conv-line]') || lastPosRef.current;
+                if (pos) { lastPosRef.current = pos; ReadingPosStore.set('convScrollMap', lessonId, pos); }
                 leavingRef.current = true;
                 try {
                     localStorage.setItem('grammarCourseKind', JSON.stringify(id.charAt(0) === 'S' ? 'S' : 'U'));
@@ -668,7 +771,7 @@
                                             <button
                                                 type="button"
                                                 key={l.id}
-                                                onClick={() => { setLessonId(l.id); setLessonMenuOpen(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                                onClick={() => { setLessonId(l.id); setLessonMenuOpen(false); }}
                                                 className={`w-full px-3 py-2.5 text-left transition-colors cursor-pointer border-b border-slate-50 last:border-b-0 ${activeItem ? 'bg-blue-50/80' : 'hover:bg-slate-50'}`}
                                             >
                                                 <div className="flex items-center justify-between gap-2">
@@ -794,7 +897,7 @@
                                 return (
                                     <React.Fragment key={ln.line_id}>
                                         {showSec && <div className="text-[11px] font-bold text-indigo-500 mt-4 mb-1 px-1">{ln.section}</div>}
-                                        <div onClick={() => setActiveLine(open ? null : ln.line_id)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
+                                        <div data-conv-line={ln.line_id} data-line-key={ln.line_id} onClick={() => setActiveLine(open ? null : ln.line_id)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
                                             <div className="flex items-start justify-between gap-2">
                                                 <div className="min-w-0 flex-1">
                                                     <div className="flex items-center gap-1.5 mb-1">
@@ -826,7 +929,7 @@
                                     {prevLesson ? (
                                         <button
                                             type="button"
-                                            onClick={() => { setLessonId(prevLesson.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                            onClick={() => setLessonId(prevLesson.id)}
                                             className="p-3 rounded-xl bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-left transition-all cursor-pointer active:scale-95"
                                         >
                                             <div className="text-[11px] font-bold text-slate-400">← 上一集</div>
@@ -836,7 +939,7 @@
                                     {nextLesson ? (
                                         <button
                                             type="button"
-                                            onClick={() => { setLessonId(nextLesson.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                            onClick={() => setLessonId(nextLesson.id)}
                                             className="p-3 rounded-xl bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-right transition-all cursor-pointer active:scale-95"
                                         >
                                             <div className="text-[11px] font-bold text-blue-500">下一集 →</div>
@@ -851,20 +954,24 @@
             );
         }
         function LyricsModule(props) {
-            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio } = props;
+            const { selectedLevels, speakWord, setCurrentTab, stopCurrentAudio, isUnlocked } = props;
             const [index, setIndex] = useState(null);       // null=載入中, false=失敗, {songs:[]}
             const [artist, setArtist] = useLocalState('lyricsArtist', '__all__');
             const [songId, setSongId] = useLocalState('lyricsSong', '');
             const [song, setSong] = useState(null);
+            const [loadedSongId, setLoadedSongId] = useState('');
             const [songErr, setSongErr] = useState('');
             const [songMenuOpen, setSongMenuOpen] = useState(false);
             const songMenuRef = React.useRef(null);
-            // 記住閱讀位置（展開的行＋捲動位置）：跳去文法課程再回來時，仍停留在原本的畫面
+            // 記住閱讀位置（展開的行＋捲動位置）：跳去其他分頁或關掉 App 再回來時，仍停留在原本的畫面
             const [actState, setActState] = useLocalState('lyricsActive', { s: '', i: null });
             const active = actState.s === songId ? actState.i : null;
             const setActive = (i) => setActState({ s: songId, i });
             const restoredRef = React.useRef('');
             const leavingRef = React.useRef(false); // 跳轉前已手動存好位置，之後的 scrollTo(0,0) 不可覆蓋
+            const readyToSaveRef = React.useRef(false);
+            const lastPosRef = React.useRef(null);
+            const saveTimerRef = React.useRef(null);
             const cacheRef = React.useRef({});
             const packRef = React.useRef(null);
             const [packInfo, setPackInfo] = useState(null);   // 已匯入的歌詞包資訊（非地端）
@@ -950,34 +1057,78 @@
 
             useEffect(() => {
                 setSongErr('');
+                readyToSaveRef.current = false;
+                lastPosRef.current = null;
                 const meta = songs.find(s => s.id === songId);
-                if (!meta) { setSong(null); return; }
-                if (cacheRef.current[songId]) { setSong(cacheRef.current[songId]); return; }
-                if (packRef.current && packRef.current.songs[meta.file]) { const d = packRef.current.songs[meta.file]; cacheRef.current[songId] = d; setSong(d); return; }
+                if (!meta) { setSong(null); setLoadedSongId(''); return; }
+                if (cacheRef.current[songId]) { setSong(cacheRef.current[songId]); setLoadedSongId(songId); return; }
+                if (packRef.current && packRef.current.songs[meta.file]) { const d = packRef.current.songs[meta.file]; cacheRef.current[songId] = d; setSong(d); setLoadedSongId(songId); return; }
                 setSong(null);
+                setLoadedSongId('');
+                let cancelled = false;
                 fetch('lyrics/' + encodeURIComponent(meta.file)).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-                    .then(d => { cacheRef.current[songId] = d; setSong(d); })
-                    .catch(() => setSongErr('讀取歌詞檔失敗：lyrics/' + meta.file));
+                    .then(d => { if (cancelled) return; cacheRef.current[songId] = d; setSong(d); setLoadedSongId(songId); })
+                    .catch(() => { if (!cancelled) setSongErr('讀取歌詞檔失敗：lyrics/' + meta.file); });
+                return () => { cancelled = true; };
             }, [songId, index]);
 
-            // 持續記錄捲動位置（離開時也記一次）
+            // 永久記憶並還原每首歌閱讀位置（跨分頁、切換歌曲、關掉 App 重開皆可回到原位）
             useEffect(() => {
-                const save = () => { if (leavingRef.current) return; try { sessionStorage.setItem('lyricsScroll', JSON.stringify({ s: songId, y: window.scrollY })); } catch (e) {} };
-                window.addEventListener('scroll', save, { passive: true });
-                return () => { save(); window.removeEventListener('scroll', save); };
+                const flush = () => {
+                    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+                    if (songId && lastPosRef.current) ReadingPosStore.set('lyricsScrollMap', songId, lastPosRef.current);
+                };
+                const onScroll = () => {
+                    if (!readyToSaveRef.current || leavingRef.current || !songId) return;
+                    const pos = ReadingPosStore.capture('[data-lyrics-line]');
+                    if (!pos) return;
+                    lastPosRef.current = pos;
+                    if (!saveTimerRef.current) {
+                        saveTimerRef.current = setTimeout(() => {
+                            saveTimerRef.current = null;
+                            if (songId && lastPosRef.current) ReadingPosStore.set('lyricsScrollMap', songId, lastPosRef.current);
+                        }, 150);
+                    }
+                };
+                const onHide = () => { if (document.visibilityState === 'hidden') flush(); };
+                window.addEventListener('scroll', onScroll, { passive: true });
+                window.addEventListener('pagehide', flush);
+                document.addEventListener('visibilitychange', onHide);
+                return () => {
+                    window.removeEventListener('scroll', onScroll);
+                    window.removeEventListener('pagehide', flush);
+                    document.removeEventListener('visibilitychange', onHide);
+                    flush();
+                };
             }, [songId]);
-            // 歌詞載入完成後還原捲動位置（每首歌每次進入只還原一次）
             useEffect(() => {
-                if (!song || restoredRef.current === songId) return;
-                restoredRef.current = songId;
-                try {
-                    const sv = JSON.parse(sessionStorage.getItem('lyricsScroll') || 'null');
-                    if (sv && sv.s === songId && sv.y > 0) requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, sv.y)));
-                } catch (e) {}
-            }, [song, songId]);
+                if (!song || loadedSongId !== songId) return;
+                const restoredKey = songId + '|' + (isUnlocked ? '1' : '0');
+                if (restoredRef.current === restoredKey) return;
+                restoredRef.current = restoredKey;
+                readyToSaveRef.current = false;
+                const sv = ReadingPosStore.get('lyricsScrollMap', songId);
+                let raf1 = 0, raf2 = 0, settleTimer = 0;
+                raf1 = requestAnimationFrame(() => {
+                    raf2 = requestAnimationFrame(() => {
+                        ReadingPosStore.restore('[data-lyrics-line]', sv);
+                        settleTimer = setTimeout(() => {
+                            if (sv) ReadingPosStore.restore('[data-lyrics-line]', sv);
+                            lastPosRef.current = ReadingPosStore.capture('[data-lyrics-line]');
+                            readyToSaveRef.current = true;
+                        }, 120);
+                    });
+                });
+                return () => {
+                    if (raf1) cancelAnimationFrame(raf1);
+                    if (raf2) cancelAnimationFrame(raf2);
+                    if (settleTimer) clearTimeout(settleTimer);
+                };
+            }, [song, loadedSongId, songId, isUnlocked]);
 
             const goCourse = (id) => {
-                try { sessionStorage.setItem('lyricsScroll', JSON.stringify({ s: songId, y: window.scrollY })); } catch (e) {}
+                const pos = ReadingPosStore.capture('[data-lyrics-line]') || lastPosRef.current;
+                if (pos) { lastPosRef.current = pos; ReadingPosStore.set('lyricsScrollMap', songId, pos); }
                 leavingRef.current = true;
                 try {
                     localStorage.setItem('grammarCourseKind', JSON.stringify(id.charAt(0) === 'S' ? 'S' : 'U'));
@@ -1124,7 +1275,7 @@
                                 return (
                                     <React.Fragment key={i}>
                                         {showSec && <div className="text-[11px] font-bold text-indigo-500 mt-4 mb-1 px-1">{ln.section}</div>}
-                                        <div onClick={() => setActive(open ? null : i)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
+                                        <div data-lyrics-line={String(i)} data-line-key={String(i)} onClick={() => setActive(open ? null : i)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
                                             <div className="text-base font-bold text-slate-800 leading-relaxed">{ln.ja}</div>
                                             {open && renderDetail(ln)}
                                         </div>
@@ -4010,6 +4161,7 @@
                                     speakWord={speak}
                                     setCurrentTab={setCurrentTab}
                                     stopCurrentAudio={stopCurrentAudio}
+                                    isUnlocked={isUnlocked}
                                 />
                             )}
 
@@ -4020,6 +4172,7 @@
                                     setCurrentTab={setCurrentTab}
                                     stopCurrentAudio={stopCurrentAudio}
                                     playbackRate={playbackRate}
+                                    isUnlocked={isUnlocked}
                                 />
                             )}
 
