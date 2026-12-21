@@ -25,7 +25,7 @@ def parse_tags_str(raw: str) -> list[str]:
 MD_SECTION_RE = re.compile(r"^#{4,6}\s*(?:📍\s*)?(.+?)\s*$")
 MD_TITLE_RE = re.compile(r"^#{1,3}\s*(?:🎬\s*)?(.+?)\s*$")
 HR_RE = re.compile(r"^-{3,}$")
-INTRO_RE = re.compile(r"^(?:人物設定|劇情銜接)[：:]")
+INTRO_RE = re.compile(r"^(?:人物設定|劇情銜接|背景設定|詞彙與文法規範|劇情簡介|本輪概要|本輪重點|學習重點|旅程進度|前情提要)[：:]")
 HEADER_RE = re.compile(
     r"^(\d+)[｜|]\s*(.+?)日文[：:]\s*(.+?)\s*假名[：:]\s*(.+?)\s*中文[：:]\s*(.+?)\s*$"
 )
@@ -141,6 +141,68 @@ def _normalize_for_match(text: str) -> str:
     return re.sub(r"\s+", "", kata_to_hira(text).replace("～", "〜"))
 
 
+def _clean_speaker(raw: str) -> str:
+    """移除角色欄中的括號動作或語氣提示，如 `翔太（自言自語）` 或 `（翌日清晨）翔太`。"""
+    cleaned = re.sub(r"[（(][^）)]*[）)]", "", raw).strip()
+    return cleaned or raw.strip()
+
+
+def _build_ruby_segments_smart(jp_text: str, kana_text: str) -> list[RubySegment] | None:
+    """第二階段振假名對齊：支援漢字鄰接數字（如 `1番線`、`第2`）、英文/縮寫詞（如 `Suica`、`ATM`）與省略引號。"""
+    token_re = re.compile(
+        r"((?:[0-9０-９]+)?[\u4e00-\u9fff々〆ヵヶ]+(?:[0-9０-９]+)?)"
+        r"|([A-Za-z0-9](?:[A-Za-z0-9'’.\-&\s]*[A-Za-z0-9])?)"
+    )
+    parts: list[tuple[str, str]] = []
+    pos = 0
+    for m in token_re.finditer(jp_text):
+        if m.start() > pos:
+            parts.append(("lit", jp_text[pos : m.start()]))
+        if m.group(1) is not None:
+            parts.append(("kanji", m.group(1)))
+        else:
+            parts.append(("latin", m.group(2)))
+        pos = m.end()
+    if pos < len(jp_text):
+        parts.append(("lit", jp_text[pos:]))
+
+    if not any(kind == "kanji" for kind, _ in parts):
+        return None
+
+    pattern_parts: list[str] = ["^"]
+    for kind, val in parts:
+        if kind == "kanji":
+            pattern_parts.append(r"(.+?)")
+        elif kind == "latin":
+            pattern_parts.append(r"(?:.+?)")
+        else:
+            norm = _normalize_for_match(val)
+            if not norm:
+                continue
+            for ch in norm:
+                if ch in "「」『』":
+                    pattern_parts.append(re.escape(ch) + "?")
+                elif ch in "・ー…、":
+                    pattern_parts.append(re.escape(ch) + "?")
+                else:
+                    pattern_parts.append(re.escape(ch))
+    pattern_parts.append("$")
+
+    norm_kana = _normalize_for_match(kana_text)
+    match = re.fullmatch("".join(pattern_parts), norm_kana)
+    if not match:
+        return None
+
+    readings = iter(match.groups())
+    segments: list[RubySegment] = []
+    for kind, val in parts:
+        if kind == "kanji":
+            segments.append(RubySegment(t=val, r=next(readings)))
+        else:
+            segments.append(RubySegment(t=val))
+    return segments
+
+
 def build_ruby_segments(jp_text: str, kana_text: str) -> list[RubySegment]:
     """將日文漢字與假名讀音對齊為 `<ruby>` 渲染片段；若無法對齊則退回整句純文字。"""
     parts = [p for p in KANJI_RUN_RE.split(jp_text) if p]
@@ -160,7 +222,8 @@ def build_ruby_segments(jp_text: str, kana_text: str) -> list[RubySegment]:
     norm_kana = _normalize_for_match(kana_text)
     match = re.fullmatch("".join(pattern_parts), norm_kana)
     if not match:
-        return [RubySegment(t=jp_text)]
+        smart = _build_ruby_segments_smart(jp_text, kana_text)
+        return smart if smart is not None else [RubySegment(t=jp_text)]
 
     readings = iter(match.groups())
     segments: list[RubySegment] = []
@@ -390,7 +453,7 @@ def parse_lesson_text(
             flush_current()
             current = {
                 "line_id": header_match.group(1),
-                "speaker": header_match.group(2).strip(),
+                "speaker": _clean_speaker(header_match.group(2)),
                 "jp_text": header_match.group(3).strip(),
                 "kana_text": header_match.group(4).strip(),
                 "cn_text": header_match.group(5).strip(),
@@ -410,7 +473,7 @@ def parse_lesson_text(
             flush_current()
             current = {
                 "line_id": ml_header_match.group(1),
-                "speaker": ml_header_match.group(2).strip(),
+                "speaker": _clean_speaker(ml_header_match.group(2)),
                 "jp_text": "",
                 "kana_text": "",
                 "cn_text": "",

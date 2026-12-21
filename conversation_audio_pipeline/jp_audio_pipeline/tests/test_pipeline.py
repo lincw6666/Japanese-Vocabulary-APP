@@ -492,3 +492,30 @@ def test_tags_parsing_override_and_natural_index_sort(tmp_path: Path) -> None:
     ]
     assert idx.lessons[0].tags == ["校園生活"]
     assert idx.lessons[1].tags == ["購物逛街"]
+
+
+def test_intro_clean_speaker_and_smart_ruby_alignment() -> None:
+    md = (
+        "### ✈️ 旅遊系列\n"
+        "> **背景設定**：長大後的翔太去日本獨旅。\n"
+        "> **詞彙與文法規範**：對齊官方字庫。\n"
+        "---\n"
+        "> **0300｜（翌日清晨，手機鬧鐘響起）翔太（半夢半醒按下鬧鐘）**\n"
+        "> **日文**：えーと、「Suica」で第2ターミナルの1番線に行こう。\n"
+        "> **假名**：えーと、すいかで だいに たーみなるの いちばんせんに いこう。\n"
+        "> **中文**：嗯，用 Suica 去第 2 航廈的 1 號月台吧。\n"
+    )
+    parsed = parse_lesson_text(md)
+    ln = parsed.blocks[0].dialogue_lines[0]
+    assert ln.speaker == "翔太"
+    ruby_map = {s.t: s.r for s in ln.ruby_segments if s.r}
+    assert ruby_map == {"第2": "だいに", "1番線": "いちばんせん", "行": "い"}
+    assert any(s.t == "Suica" and s.r is None for s in ln.ruby_segments)
+    assert len(ln.ruby_segments) > 1
+
+    segs_atm = build_ruby_segments(
+        "すみません、近くに ATM はありますか？",
+        "すみません、ちかくに えーてぃーえむは ありますか？",
+    )
+    assert {s.t: s.r for s in segs_atm if s.r} == {"近": "ちか"}
+    assert any("ATM" in s.t and s.r is None for s in segs_atm)
