@@ -33,3 +33,6 @@ conversation_audio_pipeline/jp_audio_pipeline/.cache_audio/
 conversation_audio_pipeline/jp_audio_pipeline/voicevox_engine/
 conversation_audio_pipeline/jp_audio_pipeline/*.7z*
 conversation_audio_pipeline/jp_audio_pipeline/*.zip
+
+# 給 Gemini Notebook 產生對話的劇情備份
+conversation_audio_pipeline/Gemini_Notebook_Conversation_Hint/
