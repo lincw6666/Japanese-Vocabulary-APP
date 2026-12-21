@@ -16,6 +16,7 @@
     <script src="vocab_N3.js?v=20261220" onerror="console.log('尚未建立 N3')"></script>
     <script src="vocab_N4.js?v=20261220" onerror="console.log('尚未建立 N4')"></script>
     <script src="vocab_N5.js?v=20261220" onerror="console.log('尚未建立 N5')"></script>
+    <script src="vocab_proper.js?v=20261221" onerror="console.log('尚未建立 專有名詞')"></script>
 
     <!-- 文法資料庫（情境 S01~S08、心態寶典 U01~U39、挖空題庫）與詞類活用變化引擎 -->
     <script src="grammar_DB.js?v=20261218" onerror="console.log('尚未建立 grammar_DB.js')"></script>
@@ -264,6 +265,14 @@
 
         const hiraToKata = (str) => String(str || '').replace(/[\u3041-\u3096]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60)).replace(/[\u309d-\u309e]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60));
         const encodeRelPath = (p) => String(p || '').split('/').map(encodeURIComponent).join('/');
+        const LEVEL_ORDER = ['N1', 'N2', 'N3', 'N4', 'N5', 'PROPER'];
+        const levelLabel = (lvl) => (lvl === 'PROPER' ? '專有名詞' : (lvl || ''));
+        const formatLineNum = (ln, idx) => {
+            const raw = ln && ln.line_id !== undefined ? String(ln.line_id) : '';
+            const n = parseInt(raw.replace(/\D/g, ''), 10);
+            if (!isNaN(n) && n > 0) return String(n).padStart(4, '0');
+            return String((typeof idx === 'number' ? idx : 0) + 1).padStart(4, '0');
+        };
 
         // 永久記憶各課／各首歌的閱讀位置（存 localStorage，支援跨分頁與關掉 App 重開；純索引資訊，可安全雲端同步）
         const ReadingPosStore = {
@@ -347,10 +356,17 @@
             const lastPosRef = React.useRef(null);
             const saveTimerRef = React.useRef(null);
 
-            // 單句音訊狀態
+            // 單句音訊與連續播放狀態
             const lineAudioRef = React.useRef(null);
             const [lineUrls, setLineUrls] = useState({});
             const [playingLineId, setPlayingLineId] = useState('');
+            const [cursorIdx, setCursorIdx] = useState(0);
+            const [autoPlaying, setAutoPlaying] = useState(false);
+            const autoPlayingRef = React.useRef(false);
+            const autoTimerRef = React.useRef(null);
+            const [linePickerOpen, setLinePickerOpen] = useState(false);
+            const [jumpInput, setJumpInput] = useState('');
+            const linePickerRef = React.useRef(null);
 
             const vocabIndex = useMemo(() => {
                 const m = {};
@@ -375,11 +391,33 @@
             };
 
             const pauseAllConvAudio = useCallback(() => {
+                if (autoTimerRef.current) { clearTimeout(autoTimerRef.current); autoTimerRef.current = null; }
+                autoPlayingRef.current = false;
+                setAutoPlaying(false);
                 if (lineAudioRef.current) { try { lineAudioRef.current.pause(); lineAudioRef.current.currentTime = 0; } catch (e) {} }
                 setPlayingLineId('');
             }, []);
 
             useEffect(() => () => { pauseAllConvAudio(); }, [pauseAllConvAudio]);
+
+            useEffect(() => {
+                if (lineAudioRef.current) lineAudioRef.current.playbackRate = playbackRate || 1.0;
+            }, [playbackRate]);
+
+            useEffect(() => {
+                setCursorIdx(0);
+                setLinePickerOpen(false);
+                setJumpInput('');
+            }, [lessonId]);
+
+            useEffect(() => {
+                if (!linePickerOpen) return;
+                const onDown = (e) => { if (linePickerRef.current && !linePickerRef.current.contains(e.target)) setLinePickerOpen(false); };
+                const onKey = (e) => { if (e.key === 'Escape') setLinePickerOpen(false); };
+                document.addEventListener('pointerdown', onDown);
+                document.addEventListener('keydown', onKey);
+                return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
+            }, [linePickerOpen]);
 
             const applyManifest = (m) => {
                 setPackInfo(m ? { createdAt: m.createdAt, count: ((m.index && m.index.lessons) || []).length } : null);
@@ -609,11 +647,128 @@
                 setImportMsg('已清除對話資料');
             };
 
+            const scrollLineIntoCenter = (ln) => {
+                if (!ln || !ln.line_id) return;
+                requestAnimationFrame(() => {
+                    const el = document.querySelector(`[data-conv-line="${ln.line_id}"]`);
+                    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                });
+            };
+
+            const playAtIndex = (idx, continuous) => {
+                const lines = (lesson && lesson.lines) || [];
+                if (!lines.length) return;
+                const clamped = Math.max(0, Math.min(lines.length - 1, idx));
+                if (autoTimerRef.current) { clearTimeout(autoTimerRef.current); autoTimerRef.current = null; }
+                const el = lineAudioRef.current;
+                let targetIdx = clamped;
+                while (targetIdx < lines.length && !lineUrls[lines[targetIdx].line_id]) {
+                    if (!continuous) break;
+                    targetIdx += 1;
+                }
+                if (targetIdx >= lines.length || !el || !lineUrls[lines[targetIdx].line_id]) {
+                    autoPlayingRef.current = false;
+                    setAutoPlaying(false);
+                    setPlayingLineId('');
+                    return;
+                }
+                const ln = lines[targetIdx];
+                setCursorIdx(targetIdx);
+                if (stopCurrentAudio) stopCurrentAudio();
+                el.src = lineUrls[ln.line_id];
+                el.currentTime = 0;
+                el.playbackRate = playbackRate || 1.0;
+                setPlayingLineId(ln.line_id);
+                autoPlayingRef.current = !!continuous;
+                setAutoPlaying(!!continuous);
+                if (continuous) scrollLineIntoCenter(ln);
+                el.play().catch(() => {
+                    autoPlayingRef.current = false;
+                    setAutoPlaying(false);
+                    setPlayingLineId('');
+                });
+            };
+
+            const handleAudioEnded = () => {
+                const lines = (lesson && lesson.lines) || [];
+                if (autoPlayingRef.current && lines.length > 0) {
+                    const cur = lines.findIndex(x => x.line_id === playingLineId);
+                    const nextIdx = (cur >= 0 ? cur : cursorIdx) + 1;
+                    if (nextIdx < lines.length) {
+                        autoTimerRef.current = setTimeout(() => {
+                            autoTimerRef.current = null;
+                            if (autoPlayingRef.current) playAtIndex(nextIdx, true);
+                        }, 1200);
+                        return;
+                    }
+                }
+                autoPlayingRef.current = false;
+                setAutoPlaying(false);
+                setPlayingLineId('');
+            };
+
+            const toggleAutoPlay = () => {
+                if (autoPlaying) {
+                    if (autoTimerRef.current) { clearTimeout(autoTimerRef.current); autoTimerRef.current = null; }
+                    autoPlayingRef.current = false;
+                    setAutoPlaying(false);
+                    if (lineAudioRef.current) { try { lineAudioRef.current.pause(); lineAudioRef.current.currentTime = 0; } catch (e) {} }
+                    setPlayingLineId('');
+                    return;
+                }
+                playAtIndex(cursorIdx, true);
+            };
+
+            const stepLine = (delta) => {
+                const lines = (lesson && lesson.lines) || [];
+                if (!lines.length) return;
+                const next = Math.max(0, Math.min(lines.length - 1, cursorIdx + delta));
+                if (autoPlayingRef.current) {
+                    playAtIndex(next, true);
+                } else {
+                    setCursorIdx(next);
+                    scrollLineIntoCenter(lines[next]);
+                }
+            };
+
+            const handleJumpSubmit = (e) => {
+                e.preventDefault();
+                const lines = (lesson && lesson.lines) || [];
+                if (!lines.length) return;
+                const n = parseInt(String(jumpInput || '').replace(/\D/g, ''), 10);
+                if (isNaN(n)) return;
+                let targetIdx = lines.findIndex(ln => parseInt(String(ln.line_id || '').replace(/\D/g, ''), 10) === n);
+                if (targetIdx < 0) {
+                    let bestDist = Infinity;
+                    targetIdx = 0;
+                    lines.forEach((ln, i) => {
+                        const val = parseInt(String(ln.line_id || '').replace(/\D/g, ''), 10);
+                        const d = Math.abs((isNaN(val) ? (i + 1) : val) - n);
+                        if (d < bestDist) { bestDist = d; targetIdx = i; }
+                    });
+                }
+                setLinePickerOpen(false);
+                setJumpInput('');
+                if (autoPlayingRef.current) {
+                    playAtIndex(targetIdx, true);
+                } else {
+                    setCursorIdx(targetIdx);
+                    scrollLineIntoCenter(lines[targetIdx]);
+                }
+            };
+
             const playLineAudio = (ln) => {
+                const lines = (lesson && lesson.lines) || [];
+                const idx = lines.findIndex(x => x.line_id === ln.line_id);
+                if (autoTimerRef.current) { clearTimeout(autoTimerRef.current); autoTimerRef.current = null; }
+                const wasContinuous = autoPlayingRef.current;
+                autoPlayingRef.current = false;
+                setAutoPlaying(false);
+                if (idx >= 0) setCursorIdx(idx);
                 const url = lineUrls[ln.line_id];
                 const el = lineAudioRef.current;
                 if (!url || !el) return;
-                if (playingLineId === ln.line_id) {
+                if (playingLineId === ln.line_id && !wasContinuous) {
                     el.pause();
                     el.currentTime = 0;
                     setPlayingLineId('');
@@ -705,7 +860,7 @@
                                     return (
                                         <button key={i} onClick={() => speakVocab(v)} className={`text-xs border rounded-lg px-2 py-1 text-left active:scale-95 cursor-pointer ${off ? 'bg-amber-50 border-amber-200 hover:bg-amber-100' : 'bg-slate-50 border-slate-200 hover:bg-blue-50'}`}>
                                             <span className="font-bold text-slate-800">{v.kanji}</span> <span className="text-slate-500">（{v.kana}）</span>
-                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{lvl}{off ? '・級別未勾選' : ''}</span>
+                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{levelLabel(lvl)}{off ? '・級別未勾選' : ''}</span>
                                         </button>
                                     );
                                 }
@@ -725,7 +880,7 @@
                 <div className="flex flex-col flex-1">
                     <audio
                         ref={lineAudioRef}
-                        onEnded={() => setPlayingLineId('')}
+                        onEnded={handleAudioEnded}
                     />
 
                     <div className="mb-2 flex gap-2 items-stretch">
@@ -856,6 +1011,103 @@
 
                     {lesson && (
                         <div className="pb-24">
+                            {lesson.lines && lesson.lines.length > 0 && (() => {
+                                const convLines = lesson.lines;
+                                const safeIdx = Math.max(0, Math.min(convLines.length - 1, cursorIdx));
+                                const curLine = convLines[safeIdx];
+                                const curLabel = formatLineNum(curLine, safeIdx);
+                                return (
+                                    <div className="bg-white border border-slate-200 rounded-2xl shadow-sm px-3 py-2.5 mb-3 flex items-center justify-between gap-2">
+                                        <div ref={linePickerRef} className="relative">
+                                            <button
+                                                type="button"
+                                                onClick={() => setLinePickerOpen(o => !o)}
+                                                aria-label="選擇起播句數"
+                                                aria-expanded={linePickerOpen}
+                                                className="px-3.5 py-1.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs sm:text-sm font-bold flex items-center gap-1.5 hover:bg-indigo-100 active:scale-95 transition-all cursor-pointer tabular-nums"
+                                            >
+                                                <span>第 {curLabel} 句</span>
+                                                <i className={`fas fa-chevron-down text-[10px] transition-transform ${linePickerOpen ? 'rotate-180' : ''}`}></i>
+                                            </button>
+                                            {linePickerOpen && (
+                                                <div className="absolute left-0 mt-1.5 w-72 max-w-[85vw] bg-white border border-slate-200 rounded-xl shadow-xl z-30 p-2">
+                                                    <form onSubmit={handleJumpSubmit} className="flex gap-1.5 pb-2 mb-1.5 border-b border-slate-100">
+                                                        <input
+                                                            type="text"
+                                                            inputMode="numeric"
+                                                            value={jumpInput}
+                                                            onChange={(e) => setJumpInput(e.target.value)}
+                                                            placeholder={`輸入句號（如 ${curLabel}）`}
+                                                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg outline-none focus:border-blue-500 tabular-nums"
+                                                            autoFocus
+                                                        />
+                                                        <button
+                                                            type="submit"
+                                                            className="px-3 py-1.5 text-xs font-bold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 active:scale-95 cursor-pointer flex-shrink-0"
+                                                        >
+                                                            跳轉
+                                                        </button>
+                                                    </form>
+                                                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-50">
+                                                        {convLines.map((item, i) => {
+                                                            const activeItem = i === safeIdx;
+                                                            return (
+                                                                <button
+                                                                    type="button"
+                                                                    key={item.line_id}
+                                                                    onClick={() => {
+                                                                        setLinePickerOpen(false);
+                                                                        setJumpInput('');
+                                                                        if (autoPlayingRef.current) playAtIndex(i, true);
+                                                                        else { setCursorIdx(i); scrollLineIntoCenter(item); }
+                                                                    }}
+                                                                    className={`w-full px-2 py-2 text-left flex items-center gap-2 text-xs rounded-lg transition-colors cursor-pointer ${activeItem ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 hover:bg-slate-50'}`}
+                                                                >
+                                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold flex-shrink-0 tabular-nums ${activeItem ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500'}`}>{formatLineNum(item, i)}</span>
+                                                                    <span className="text-[10px] text-slate-400 flex-shrink-0">{item.speaker}</span>
+                                                                    <span className="truncate flex-1">{item.jp_text}</span>
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                                            <button
+                                                type="button"
+                                                disabled={safeIdx <= 0}
+                                                onClick={() => stepLine(-1)}
+                                                aria-label="上一句"
+                                                title="上一句"
+                                                className="w-9 h-9 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+                                            >
+                                                <i className="fas fa-backward-step text-sm"></i>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={toggleAutoPlay}
+                                                aria-label={autoPlaying ? '暫停連續播放' : '開始連續播放'}
+                                                title={autoPlaying ? '暫停連續播放' : '從本句連續播放'}
+                                                className={`w-10 h-10 rounded-full text-white shadow-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${autoPlaying ? 'bg-rose-500 hover:bg-rose-600' : 'bg-blue-600 hover:bg-blue-700'}`}
+                                            >
+                                                <i className={`fas ${autoPlaying ? 'fa-pause' : 'fa-play ml-0.5'} text-sm`}></i>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={safeIdx >= convLines.length - 1}
+                                                onClick={() => stepLine(1)}
+                                                aria-label="下一句"
+                                                title="下一句"
+                                                className="w-9 h-9 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+                                            >
+                                                <i className="fas fa-forward-step text-sm"></i>
+                                            </button>
+                                        </div>
+                                    </div>
+                                );
+                            })()}
                             <div className="flex items-start justify-between gap-2 mb-3">
                                 <div className="min-w-0">
                                     <div className="flex items-center gap-1.5 flex-wrap mb-1">
@@ -897,7 +1149,7 @@
                                 return (
                                     <React.Fragment key={ln.line_id}>
                                         {showSec && <div className="text-[11px] font-bold text-indigo-500 mt-4 mb-1 px-1">{ln.section}</div>}
-                                        <div data-conv-line={ln.line_id} data-line-key={ln.line_id} onClick={() => setActiveLine(open ? null : ln.line_id)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50'}`}>
+                                        <div data-conv-line={ln.line_id} data-line-key={ln.line_id} onClick={() => setActiveLine(open ? null : ln.line_id)} className={`rounded-xl border p-3 mb-2 cursor-pointer transition-all ${isThisPlaying ? 'bg-blue-50/40 border-blue-400 ring-2 ring-blue-300 shadow-sm' : (open ? 'bg-white border-blue-300 shadow-md' : 'bg-white border-slate-100 hover:bg-blue-50')}`}>
                                             <div className="flex items-start justify-between gap-2">
                                                 <div className="min-w-0 flex-1">
                                                     <div className="flex items-center gap-1.5 mb-1">
@@ -1175,7 +1427,7 @@
                                     return (
                                         <button key={i} onClick={() => speakWord(v, false)} className={`text-xs border rounded-lg px-2 py-1 text-left active:scale-95 ${off ? 'bg-amber-50 border-amber-200 hover:bg-amber-100' : 'bg-slate-50 border-slate-200 hover:bg-blue-50'}`}>
                                             <span className="font-bold text-slate-800">{v.kanji}</span> <span className="text-slate-500">（{v.kana}）</span>
-                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{lvl}{off ? '・級別未勾選' : ''}</span>
+                                            <span className="text-blue-600"> {v.meaning}</span> <span className="text-[10px] text-slate-400">{levelLabel(lvl)}{off ? '・級別未勾選' : ''}</span>
                                         </button>
                                     );
                                 }
@@ -1487,14 +1739,14 @@
                 const words = Array.from(new Set(ids)).map(id => vocabIndex[id]).filter(w => w && selectedLevels.indexOf(levelOfId(w.id)) >= 0);
                 return (
                     <Card>
-                        <div className="text-sm font-bold text-slate-600 mb-2"><i className="fas fa-book mr-1 text-blue-500"></i>關聯單字（依側邊欄級別 {selectedLevels.join('、')} 篩選）</div>
+                        <div className="text-sm font-bold text-slate-600 mb-2"><i className="fas fa-book mr-1 text-blue-500"></i>關聯單字（依側邊欄級別 {selectedLevels.map(levelLabel).join('、')} 篩選）</div>
                         {words.length === 0 ? (
                             <div className="text-xs text-slate-400">目前勾選的級別沒有此課的關聯單字，可到側邊欄勾選更多級別。</div>
                         ) : (
                             <div className="flex flex-wrap gap-2">{words.map(w => (
                                 <button key={w.id} onClick={() => speakWord(w, false)} className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-left hover:bg-blue-50 active:scale-95">
                                     <span className="font-bold text-slate-800">{w.kanji}</span> <span className="text-slate-500">（{w.kana}）</span>
-                                    <span className="text-blue-600"> {w.meaning}</span> <span className="text-[10px] text-slate-400">{levelOfId(w.id)}</span>
+                                    <span className="text-blue-600"> {w.meaning}</span> <span className="text-[10px] text-slate-400">{levelLabel(levelOfId(w.id))}</span>
                                 </button>
                             ))}</div>
                         )}
@@ -1672,7 +1924,7 @@
                 return (
                     <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-100" id="grammar_exam_setup">
                         <h2 className="text-lg font-bold mb-1 border-b pb-2"><i className="fas fa-sliders-h mr-2"></i>文法測驗設定</h2>
-                        <div className="text-[11px] text-slate-400 mb-4">目前級別：{selectedLevels.join('、')}（到側邊欄 <button className="text-blue-500 underline" onClick={() => setShowSidebar(true)}>切換</button>）</div>
+                        <div className="text-[11px] text-slate-400 mb-4">目前級別：{selectedLevels.map(levelLabel).join('、')}（到側邊欄 <button className="text-blue-500 underline" onClick={() => setShowSidebar(true)}>切換</button>）</div>
 
                         <p className="text-sm font-bold text-slate-500 mb-2">測驗模式</p>
                         <div className="flex flex-col gap-2 mb-5">{modes.map(m => (
@@ -1813,7 +2065,7 @@
                                 <React.Fragment>
                                     <span className="text-[10px] font-bold bg-emerald-50 text-emerald-600 px-2 py-0.5 rounded-full">活用變化</span>
                                     <span className="text-[10px] font-bold bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full">{src.formLabel}</span>
-                                    <span className="text-[10px] font-bold bg-blue-50 text-blue-600 px-2 py-0.5 rounded-full">{levelOfId(src.wordId)}</span>
+                                    <span className="text-[10px] font-bold bg-blue-50 text-blue-600 px-2 py-0.5 rounded-full">{levelLabel(levelOfId(src.wordId))}</span>
                                 </React.Fragment>
                             )}
                         </div>
@@ -1983,7 +2235,13 @@
                 }
             };
 
-            const availableLevels = window.VOCAB_DB ? Object.keys(window.VOCAB_DB).sort() : [];
+            const availableLevels = window.VOCAB_DB ? Object.keys(window.VOCAB_DB).sort((a, b) => {
+                const ia = LEVEL_ORDER.indexOf(a), ib = LEVEL_ORDER.indexOf(b);
+                if (ia >= 0 && ib >= 0) return ia - ib;
+                if (ia >= 0) return -1;
+                if (ib >= 0) return 1;
+                return a.localeCompare(b);
+            }) : [];
 
             // 👉 新增：全域語速控制與記憶
             const [playbackRate, setPlaybackRate] = useState(() => {
@@ -2005,7 +2263,7 @@
                         if (valid.length > 0) return valid;
                     }
                 } catch(e) {}
-                return availableLevels.length > 0 ? [availableLevels[availableLevels.length-1]] : [];
+                return availableLevels.includes('N5') ? ['N5'] : (availableLevels.length > 0 ? [availableLevels[0]] : []);
             });
             const [currentTab, setCurrentTab] = useState(() => { const t = localStorage.getItem('currentTab') || 'study'; return t; });
 
@@ -3084,12 +3342,12 @@
                                     <div className="p-5 flex-1 overflow-y-auto">
                                         {/* 級別選擇 */}
                                         <div className="mb-8">
-                                            <h3 className="text-sm font-bold text-slate-500 mb-3">級別 (N1-N5)</h3>
+                                            <h3 className="text-sm font-bold text-slate-500 mb-3">級別與詞庫</h3>
                                             <div className="grid grid-cols-3 gap-2">
                                                 {availableLevels.map(lvl => (
-                                                    <label key={lvl} className={`flex justify-center items-center py-2 rounded-lg cursor-pointer text-sm font-bold border transition-all active:scale-95 ${selectedLevels.includes(lvl) ? 'bg-blue-50 border-blue-500 text-blue-700 shadow-sm' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}>
+                                                    <label key={lvl} className={`flex justify-center items-center py-2 px-1 rounded-lg cursor-pointer text-sm font-bold border transition-all active:scale-95 ${selectedLevels.includes(lvl) ? 'bg-blue-50 border-blue-500 text-blue-700 shadow-sm' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}>
                                                         <input type="checkbox" className="hidden" checked={selectedLevels.includes(lvl)} onChange={(e) => { if(e.target.checked) setSelectedLevels([...selectedLevels, lvl]); else if(selectedLevels.length > 1) setSelectedLevels(selectedLevels.filter(l => l !== lvl)); }} />
-                                                        {lvl}
+                                                        {levelLabel(lvl)}
                                                     </label>
                                                 ))}
                                             </div>
@@ -3272,7 +3530,7 @@
                         )}
                         <div className="bg-white shadow-sm sticky top-0 z-10">
                             <div className="p-4 flex justify-between items-center">
-                                <h1 className="text-xl font-bold text-slate-800">日文全方位自學 <span className="text-xs text-slate-400 font-normal">v6.0 對話版</span></h1>
+                                <h1 className="text-xl font-bold text-slate-800">日文全方位自學 <span className="text-xs text-slate-400 font-normal">v6.1 連播＆專有名詞版</span></h1>
                             </div>
 
                             {/* 👉 修改：加入側邊欄按鈕，並重新排列 Tab */}
