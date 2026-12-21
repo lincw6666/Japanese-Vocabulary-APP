@@ -63,7 +63,7 @@ def adv_units():
 
 def load_vocab():
     by_kk, by_k, by_kana, by_id = {}, {}, {}, {}
-    for lvl in ["N5", "N4", "N3", "N2", "N1"]:
+    for lvl in ["N5", "N4", "N3", "N2", "N1", "proper"]:
         p = os.path.join(BASE, "vocab_%s.js" % lvl)
         if not os.path.exists(p): continue
         t = open(p, encoding="utf-8").read()

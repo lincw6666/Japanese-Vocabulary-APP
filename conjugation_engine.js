@@ -89,6 +89,7 @@
     var k = (word.kanji || '').trim(), r = (word.kana || '').trim().replace(/\s+/g, '');
     var notes = word.notes || '', cats = word.categories || [];
     if (!k || !r) return null;
+    if (String(word.id || '').indexOf('PROPER_') === 0 || /專有名詞/.test(notes)) return null; // 專有名詞不出活用變化題
     if (/[～〜~/／・（）()「」。、\s]/.test(k)) return null; // 片語、含符號的不處理
     var type = null;
     if (k === 'する' || k === '来る' || k === 'くる' || k === '來る') type = 'v3';

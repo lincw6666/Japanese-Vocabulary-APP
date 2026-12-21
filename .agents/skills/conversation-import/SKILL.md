@@ -70,13 +70,14 @@ description: >-
 - 檢查 `grammar[].refs` 無不存在的單元 ID，且確認 `unittest`：`.venv/bin/pytest -v tests/test_pipeline.py` 通過。
 - 查看 `--parse` 最後輸出的「文法講解品質健檢」；有警告代表講解仍太簡略，回到步驟 1 的「文法講解深化重寫」補強後重跑。
 
-### 3. 自動補齊單字庫與單字音檔（不用詢問，直接補齊）
-比對新對話中所有 `vocab_drills` 與根目錄 `vocab_N5.js～vocab_N1.js`：
-- 若發現單字庫尚未收錄的正式單字，**不用詢問使用者，直接自動補齊到 `vocab_N*.js`**（純數字時間詞、單獨助詞、`する`／`来る` 等非詞典獨立收錄項目除外；依 `lyrics/vocab_prompt.template.md` 與 `add_vocab_from_lyrics.py` 規範撰寫原創例句並計算 UniDic 重音，絕不抄錄對話原句）。
-- 補齊單字後立刻執行：
-  1. `uv run --with edge-tts --with requests --with fugashi --with unidic-lite python3 download_audio.py`（生成單字、中文與例句 MP3，並更新 `audio/tts_manifest.json`）
+### 3. 自動補齊單字庫與專有名詞庫（不用詢問，直接補齊）
+比對新對話中所有 `vocab_drills` 與根目錄 `vocab_N5.js～vocab_N1.js`、`vocab_proper.js`：
+- 若發現一般正式單字尚未收錄，**不用詢問使用者，直接自動補齊到 `vocab_N*.js`**（純數字時間詞、單獨助詞、`する`／`来る` 等非詞典獨立收錄項目除外；依 `lyrics/vocab_prompt.template.md` 與 `add_vocab_from_lyrics.py` 規範撰寫原創例句並計算 UniDic 重音，絕不抄錄對話原句）。
+- 若對話出現**專有名詞**（地名 `地名`、料理餐點 `菜色`／`居酒屋`、飲品 `飲品`、地標設施 `地標設施`、交通路線 `交通路線`、品牌店名等），請自動收錄至根目錄 `vocab_proper.js`（`window.VOCAB_DB.PROPER`，ID 為 `PROPER_xxx`，`notes: "專有名詞"`，依情境標記 `categories`，例句須原創不可抄對話）。
+- 補齊後立刻執行：
+  1. `uv run --with edge-tts --with requests --with fugashi --with unidic-lite python3 download_audio.py`（自動掃描所有 `vocab_*.js` 生成單字、中文與例句 MP3，並更新 `audio/tts_manifest.json`）
   2. `python3 pack_audio_import.py`（更新根目錄 `audio_extra.zip`）
-  3. 更新 `index.html` 的 `vocab_N*.js?v=` 快取版本號。
+  3. 更新 `index.html` 的 `vocab_*.js?v=` 快取版本號。
 
 ### 4. 語音編譯（`--compile`）
 1. **預設引擎（Edge TTS 日語聲優，零安裝）**：
