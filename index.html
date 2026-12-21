@@ -13,10 +13,10 @@
     <!-- 自動讀取同資料夾下的單字庫 -->
     <script src="vocab_N1.js?v=20261220" onerror="console.log('尚未建立 N1')"></script>
     <script src="vocab_N2.js?v=20261220" onerror="console.log('尚未建立 N2')"></script>
-    <script src="vocab_N3.js?v=20261220" onerror="console.log('尚未建立 N3')"></script>
-    <script src="vocab_N4.js?v=20261220" onerror="console.log('尚未建立 N4')"></script>
-    <script src="vocab_N5.js?v=20261220" onerror="console.log('尚未建立 N5')"></script>
-    <script src="vocab_proper.js?v=20261221" onerror="console.log('尚未建立 專有名詞')"></script>
+    <script src="vocab_N3.js?v=20261221" onerror="console.log('尚未建立 N3')"></script>
+    <script src="vocab_N4.js?v=20261221" onerror="console.log('尚未建立 N4')"></script>
+    <script src="vocab_N5.js?v=20261221" onerror="console.log('尚未建立 N5')"></script>
+    <script src="vocab_proper.js?v=20261221b" onerror="console.log('尚未建立 專有名詞')"></script>
 
     <!-- 文法資料庫（情境 S01~S08、心態寶典 U01~U39、挖空題庫）與詞類活用變化引擎 -->
     <script src="grammar_DB.js?v=20261218" onerror="console.log('尚未建立 grammar_DB.js')"></script>
@@ -477,10 +477,14 @@
                 }
             };
             const speakerBadgeCls = (sp) => {
+                if (!sp) return 'bg-slate-50 text-slate-700 border border-slate-200';
                 if (sp === '翔太') return 'bg-sky-50 text-sky-700 border border-sky-200';
                 if (sp === '美咲') return 'bg-rose-50 text-rose-700 border border-rose-200';
-                if (sp === '店員') return 'bg-amber-50 text-amber-700 border border-amber-200';
-                if (sp && sp.indexOf('媽媽') >= 0) return 'bg-violet-50 text-violet-700 border border-violet-200';
+                if (sp === '旁白') return 'bg-indigo-50 text-indigo-700 border border-indigo-200';
+                if (sp.indexOf('廣播') >= 0) return 'bg-cyan-50 text-cyan-700 border border-cyan-200';
+                if (sp === '民俊' || sp === '盧卡斯' || sp === '田中先生') return 'bg-emerald-50 text-emerald-700 border border-emerald-200';
+                if (sp.indexOf('媽媽') >= 0) return 'bg-violet-50 text-violet-700 border border-violet-200';
+                if (/(店員|老闆|櫃檯|站務員|工作人員|服務|人員|巫女|審查官|海關)/.test(sp)) return 'bg-amber-50 text-amber-700 border border-amber-200';
                 return 'bg-slate-50 text-slate-700 border border-slate-200';
             };
 
