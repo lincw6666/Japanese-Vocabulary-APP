@@ -88,6 +88,7 @@ description: >-
      # 或編譯全部課程：.venv/bin/python main.py --compile --all
      ```
    - 驗證每課 `output/<slug>/lesson.json`、`lines/*.mp3`（44.1kHz Mono）與 `output/index.json` 皆齊全。
+   - 註：`--compile` 會自動呼叫 `src/vocab_matcher.py`（UniDic）寫入每句的 `auto_vocab_ids`；若日後單獨更新了 `vocab_*.js`，可執行 `.venv/bin/python main.py --enrich-vocab` 原地刷新所有 `lesson.json` 的 `auto_vocab_ids`（無需重錄 MP3），再重跑 `pack_conversations.py`。
 2. **選用模式（VOICEVOX Engine，僅在使用者主動明確要求時）**：
    - 若使用者於當前對話明確指定使用 VOICEVOX 並同意在本機啟動／安裝，才可改加 `--jp-backend voicevox`（需先確認本機 `http://127.0.0.1:50021` 可連線；結束後務必關閉服務，並依使用者指示清理暫存檔）。
 

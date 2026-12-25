@@ -16,7 +16,7 @@ from src.parser import (
     parse_lesson_files,
     parse_tags_str,
 )
-from src.stage2_compile import compile_dialogue_only, compile_lesson, rebuild_output_index
+from src.stage2_compile import compile_dialogue_only, compile_lesson, enrich_all_lessons, rebuild_output_index
 from src.state import (
     DEFAULT_INPUT_ROOT,
     DEFAULT_STATE_PATH,
@@ -39,6 +39,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument("--record-state", action="store_true", help="將已完成編譯的 --input 檔案寫入／更新 state.json")
     mode.add_argument("--parse", action="store_true", help="執行 Step 1：解析單一或多個教材文本並產出 raw_blocks.json")
     mode.add_argument("--compile", action="store_true", help="執行編譯：預設為純對話單句 MP3（加 --with-podcast 才併編 Podcast）")
+    mode.add_argument("--enrich-vocab", action="store_true", help="依最新 vocab_*.js 原地補齊 lesson.json 的 auto_vocab_ids（不重錄任何 MP3）")
 
     parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT, help="--scan / --record-state 的輸入根目錄（預設 input）")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH, help="狀態追蹤檔路徑（預設 state.json）")
@@ -199,6 +200,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  …另有 {len(warns) - 40} 則")
         else:
             print("✅ 文法講解品質健檢通過")
+        return 0
+
+    if args.enrich_vocab:
+        try:
+            results = enrich_all_lessons(Path("output"), lesson_slug=args.lesson)
+        except Exception as exc:
+            print(f"❌ 單字關聯補齊失敗：{exc}", file=sys.stderr)
+            return 1
+        total_lines = sum(n for _, n, _ in results)
+        total_hits = sum(m for _, _, m in results)
+        print(f"✅ 已補齊 {len(results)} 課・{total_lines} 句・共 {total_hits} 筆 auto_vocab_ids（未重錄任何 MP3）")
         return 0
 
     if args.all and not args.with_podcast:

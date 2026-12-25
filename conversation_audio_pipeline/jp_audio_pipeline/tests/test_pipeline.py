@@ -10,11 +10,13 @@ from src.models import CompiledLesson, CompiledLine
 from src.parser import build_ruby_segments, lint_grammar_quality, parse_lesson_file, parse_lesson_files, parse_lesson_text
 from src.stage2_compile import (
     TimelineAccumulator,
+    enrich_lesson_file,
     probe_duration_ms,
     rebuild_output_index,
     sanitize_inline_jp_tags,
     split_podcast_tokens,
 )
+from src.vocab_matcher import VocabMatcher
 from src.state import format_scan_report, load_state, md5_of, record_state_entry, scan_input_dir
 from src.tts_backends import (
     DualTTSBackend,
@@ -519,3 +521,53 @@ def test_intro_clean_speaker_and_smart_ruby_alignment() -> None:
     )
     assert {s.t: s.r for s in segs_atm if s.r} == {"近": "ちか"}
     assert any("ATM" in s.t and s.r is None for s in segs_atm)
+
+
+def test_vocab_matcher_og_homophones_and_enrich(tmp_path: Path) -> None:
+    matcher = VocabMatcher()
+
+    def matched_words(jp: str) -> set[str]:
+        return {matcher.by_id[i]["kanji"] for i in matcher.match_line_vocab_ids(jp)}
+
+    # お/ご 前綴名詞正確對應
+    og_hits = matched_words("お風呂に入って、お土産とお菓子とお祭りのお守りを買う。")
+    assert {"お風呂", "お土産", "お菓子", "お祭り", "お守り"}.issubset(og_hits)
+
+    # 嚴格詞性過濾：避免同音誤配（すみません≠棲む、いい≠宵）
+    assert "棲む" not in matched_words("すみません、いいですか？")
+    assert "宵" not in matched_words("いい天気だね。")
+    assert "良い" in matched_words("いい天気だね。")
+
+    # 既有詞條於 0108 皆可命中（含 含まれてる -> 含む）
+    line_0108 = "あ、すでにオンライン決済されてますね！ドミトリーの暗証番号はこちらのメモに含まれてるので、確認してください。"
+    h0108 = matched_words(line_0108)
+    assert {"決済", "含む", "こちら", "番号", "メモ"}.issubset(h0108)
+    assert "棲む" not in h0108
+
+    # enrich_lesson_file 僅更新 auto_vocab_ids，不動 line_audio
+    lesson = CompiledLesson(
+        id="t_enrich",
+        category="測試",
+        title="測試單元",
+        speakers=["翔太"],
+        lines=[
+            CompiledLine(
+                line_id="001",
+                speaker="翔太",
+                jp_text="いい天気だね。お風呂に入ろう。",
+                kana_text="いいてんきだね。おふろにはいろう。",
+                cn_text="天氣真好。去泡澡吧。",
+                block_id=1,
+                line_audio="lines/001.mp3",
+            )
+        ],
+    )
+    lp = tmp_path / "lesson.json"
+    lp.write_text(lesson.model_dump_json(indent=2), encoding="utf-8")
+    n_lines, n_hits = enrich_lesson_file(lp, matcher=matcher)
+    assert n_lines == 1
+    assert n_hits >= 3
+    reloaded = CompiledLesson.model_validate_json(lp.read_text(encoding="utf-8"))
+    assert reloaded.lines[0].line_audio == "lines/001.mp3"
+    assert "N5_213" in reloaded.lines[0].auto_vocab_ids
+    assert "N5_159" in reloaded.lines[0].auto_vocab_ids

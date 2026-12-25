@@ -123,6 +123,7 @@ class CompiledLine(DialogueLine):
 
     block_id: int
     line_audio: str
+    auto_vocab_ids: list[str] = Field(default_factory=list)
     step_a: TimeRange | None = None
     step_b: TimeRange | None = None
 

@@ -22,6 +22,7 @@ from .models import (
 )
 from .parser import build_ruby_segments
 from .tts_backends import DualTTSBackend, SAMPLE_RATE, run_subprocess
+from .vocab_matcher import VocabMatcher, get_default_matcher
 
 JP_TAG_SPLIT_RE = re.compile(r"(<jp>.*?</jp>)", re.DOTALL)
 BARE_KANA_RE = re.compile(r"([\u3040-\u309F\u30A0-\u30FFー]+)")
@@ -149,10 +150,13 @@ async def compile_dialogue_only(
                 speakers.append(line.speaker)
             ordered_pairs.append((block.block_id, line))
 
+    matcher = get_default_matcher()
+
     async def build_one(block_id: int, line: object) -> CompiledLine:
         flac_path = await backend.get_jp_tts(line.speaker, line.jp_text, speed=1.0)
         await backend.export_mp3(flac_path, lesson_dir / "lines" / f"{line.line_id}.mp3")
         ruby = line.ruby_segments or build_ruby_segments(line.jp_text, line.kana_text)
+        auto_ids = matcher.match_line_vocab_ids(line.jp_text)
         return CompiledLine(
             line_id=line.line_id,
             speaker=line.speaker,
@@ -164,6 +168,7 @@ async def compile_dialogue_only(
             grammar=line.grammar,
             ruby_segments=ruby,
             vocab_drills=line.vocab_drills,
+            auto_vocab_ids=auto_ids,
             section=line.section,
             block_id=block_id,
             line_audio=f"lines/{line.line_id}.mp3",
@@ -339,6 +344,7 @@ async def compile_lesson(
         encoding="utf-8",
     )
 
+    matcher = get_default_matcher()
     resolved_id = lesson_id or script.lesson_id or lesson_dir.name
     resolved_title = script.title or resolved_id
     speakers: list[str] = []
@@ -359,6 +365,7 @@ async def compile_lesson(
                 grammar=line.grammar,
                 ruby_segments=ruby,
                 vocab_drills=line.vocab_drills,
+                auto_vocab_ids=matcher.match_line_vocab_ids(line.jp_text),
                 section=line.section,
                 block_id=block_id,
                 line_audio=f"lines/{line.line_id}.mp3",
@@ -379,3 +386,36 @@ async def compile_lesson(
     )
     (lesson_dir / "lesson.json").write_text(compiled.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return timeline
+
+
+def enrich_lesson_file(lesson_json: Path, matcher: VocabMatcher | None = None) -> tuple[int, int]:
+    """原地更新單一 lesson.json 的 `auto_vocab_ids`（不重錄任何 MP3）。回傳 (總句數, 總匹配單字數)。"""
+    active_matcher = matcher or get_default_matcher()
+    compiled = CompiledLesson.model_validate_json(lesson_json.read_text(encoding="utf-8"))
+    total_matches = 0
+    for ln in compiled.lines:
+        ln.auto_vocab_ids = active_matcher.match_line_vocab_ids(ln.jp_text)
+        total_matches += len(ln.auto_vocab_ids)
+    lesson_json.write_text(compiled.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    return len(compiled.lines), total_matches
+
+
+def enrich_all_lessons(
+    output_root: Path,
+    lesson_slug: str | None = None,
+    matcher: VocabMatcher | None = None,
+) -> list[tuple[str, int, int]]:
+    """批次更新 output/*/lesson.json（或指定 --lesson）的 `auto_vocab_ids` 並重建 index.json。"""
+    active_matcher = matcher or get_default_matcher()
+    if lesson_slug:
+        targets = [output_root / lesson_slug / "lesson.json"]
+        if not targets[0].is_file():
+            raise FileNotFoundError(f"找不到課程 JSON：{targets[0]}")
+    else:
+        targets = sorted(output_root.glob("*/lesson.json"))
+    results: list[tuple[str, int, int]] = []
+    for lp in targets:
+        n_lines, n_matches = enrich_lesson_file(lp, matcher=active_matcher)
+        results.append((lp.parent.name, n_lines, n_matches))
+    rebuild_output_index(output_root)
+    return results
