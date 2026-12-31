@@ -538,10 +538,10 @@ def test_vocab_matcher_og_homophones_and_enrich(tmp_path: Path) -> None:
     assert "宵" not in matched_words("いい天気だね。")
     assert "良い" in matched_words("いい天気だね。")
 
-    # 既有詞條於 0108 皆可命中（含 含まれてる -> 含む）
+    # 既有詞條於 0108 皆可命中（含 含まれてる -> 含む；暗証番号 以完整複合詞優先匹配）
     line_0108 = "あ、すでにオンライン決済されてますね！ドミトリーの暗証番号はこちらのメモに含まれてるので、確認してください。"
     h0108 = matched_words(line_0108)
-    assert {"決済", "含む", "こちら", "番号", "メモ"}.issubset(h0108)
+    assert {"すでに", "オンライン", "決済", "ドミトリー", "暗証番号", "含む", "こちら", "メモ"}.issubset(h0108)
     assert "棲む" not in h0108
 
     # enrich_lesson_file 僅更新 auto_vocab_ids，不動 line_audio
@@ -571,3 +571,24 @@ def test_vocab_matcher_og_homophones_and_enrich(tmp_path: Path) -> None:
     assert reloaded.lines[0].line_audio == "lines/001.mp3"
     assert "N5_213" in reloaded.lines[0].auto_vocab_ids
     assert "N5_159" in reloaded.lines[0].auto_vocab_ids
+
+
+def test_nested_parens_speaker_and_editorial_note_skip() -> None:
+    md = (
+        "### 🎬 第 19 輪\n"
+        "#### 📍 段落一：河口湖\n"
+        "*(註：此處為編註說明，應自動略過)*\n"
+        "> **1819｜翔太**（走上階梯，門口擺著「卡奇卡奇山（カチカチ山）」的立牌）\n"
+        "> **日文**：いい景色だね。\n"
+        "> **假名**：いい けしきだね。\n"
+        "> **中文**：風景真好。\n"
+        "---\n"
+        "> **1900｜旁白（第 20 輪預告）**（隔天清晨（晴天），準備出發）\n"
+        "> **日文**：また明日！\n"
+        "> **假名**：また あした！\n"
+        "> **中文**：明天見！\n"
+    )
+    parsed = parse_lesson_text(md)
+    lines = [ln for b in parsed.blocks for ln in b.dialogue_lines]
+    assert [ln.speaker for ln in lines] == ["翔太", "旁白"]
+    assert [ln.line_id for ln in lines] == ["1819", "1900"]

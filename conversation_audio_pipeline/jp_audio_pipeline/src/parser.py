@@ -26,6 +26,7 @@ MD_SECTION_RE = re.compile(r"^#{4,6}\s*(?:📍\s*)?(.+?)\s*$")
 MD_TITLE_RE = re.compile(r"^#{1,3}\s*(?:🎬\s*)?(.+?)\s*$")
 HR_RE = re.compile(r"^-{3,}$")
 INTRO_RE = re.compile(r"^(?:人物設定|劇情銜接|背景設定|詞彙與文法規範|劇情簡介|本輪概要|本輪重點|學習重點|旅程進度|前情提要)[：:]")
+NOTE_LINE_RE = re.compile(r"^\*?[（(](?:註|注)[：:].*[）)]\*?$")
 HEADER_RE = re.compile(
     r"^(\d+)[｜|]\s*(.+?)日文[：:]\s*(.+?)\s*假名[：:]\s*(.+?)\s*中文[：:]\s*(.+?)\s*$"
 )
@@ -142,8 +143,16 @@ def _normalize_for_match(text: str) -> str:
 
 
 def _clean_speaker(raw: str) -> str:
-    """移除角色欄中的括號動作或語氣提示，如 `翔太（自言自語）` 或 `（翌日清晨）翔太`。"""
-    cleaned = re.sub(r"[（(][^）)]*[）)]", "", raw).strip()
+    """移除角色欄中的括號動作或語氣提示（支援巢狀全／半形括號），如 `翔太（…（カチカチ山）…）`。"""
+    cleaned = raw.strip()
+    while True:
+        next_cleaned = re.sub(r"[（(][^（）()]*[）)]", "", cleaned).strip()
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    # 若仍有未配對括號，從第一個括號起截斷
+    if cleaned:
+        cleaned = re.split(r"[（(]", cleaned, maxsplit=1)[0].strip()
     return cleaned or raw.strip()
 
 
@@ -445,7 +454,7 @@ def parse_lesson_text(
             header_title = header_title or md_title_match.group(1).strip()
             continue
 
-        if current is None and INTRO_RE.match(line):
+        if current is None and (INTRO_RE.match(line) or NOTE_LINE_RE.match(line)):
             continue
 
         header_match = HEADER_RE.match(line)
